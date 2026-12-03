@@ -280,6 +280,7 @@ async function settleMatch(room, winnerId, reason) {
       updated.push({
         uid: player.uid,
         economy: {
+          settlementConfirmed: true,
           username: player.name,
           leagueTier: payload.leagueTier,
           leagueName: leagueCfg.name,
@@ -310,6 +311,36 @@ async function settleMatch(room, winnerId, reason) {
     });
     return byUid;
   });
+}
+
+async function unchangedMatchEconomy(room) {
+  const result = {};
+  for (const player of Object.values(room.players)) {
+    let currentCoins = Number(player.startingCoins) || 0;
+    if (db && player.uid) {
+      try {
+        const profile = await loadPlayerProfile(player.uid);
+        currentCoins = Number(profile.coin) || 0;
+      } catch (error) {
+        console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
+      }
+    } else if (!db && player.uid) {
+      currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
+    }
+    result[player.uid] = {
+      settlementConfirmed: true,
+      currentCoins,
+      netGoldDelta: 0,
+      goldEarned: 0,
+      goldLost: 0,
+      winStreak: Number(player.careerWinStreak) || 0,
+      completedThreeStreak: false,
+      leagueTier: player.leagueTier || 'BRONZE',
+      playerSkillRating: Number(player.playerSkillRating) || 1000,
+      voided: true,
+    };
+  }
+  return result;
 }
 
 const server = http.createServer((req, res) => {
@@ -613,35 +644,6 @@ async function finishMatch(room, winnerId, reason) {
 
   rooms.delete(room.roomId);
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
-}
-
-async function unchangedMatchEconomy(room) {
-  const result = {};
-  for (const player of Object.values(room.players)) {
-    let currentCoins = Number(player.startingCoins) || 0;
-    if (db && player.uid) {
-      try {
-        const profile = await loadPlayerProfile(player.uid);
-        currentCoins = Number(profile.coin) || 0;
-      } catch (error) {
-        console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
-      }
-    } else if (!db && player.uid) {
-      currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
-    }
-    result[player.uid] = {
-      currentCoins,
-      netGoldDelta: 0,
-      goldEarned: 0,
-      goldLost: 0,
-      winStreak: Number(player.careerWinStreak) || 0,
-      completedThreeStreak: false,
-      leagueTier: player.leagueTier || 'BRONZE',
-      playerSkillRating: Number(player.playerSkillRating) || 1000,
-      voided: true,
-    };
-  }
-  return result;
 }
 
 wss.on('connection', (ws) => {

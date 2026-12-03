@@ -131,7 +131,9 @@ async function loadPlayerProfile(uid) {
     uid,
     docId: playerDoc.id,
     username: raw.username || 'Player',
-    avatar: typeof raw.avatar === 'string' ? raw.avatar : intelligence.PLAYER_DEFAULTS.avatar,
+    avatar: typeof raw.avatar === 'string' && raw.avatar.trim()
+      ? raw.avatar.trim()
+      : null,
     coin: typeof raw.coin === 'number' ? raw.coin : 1000,
     diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
     winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
@@ -510,7 +512,7 @@ function broadcastRoomState(room, eventMeta = null) {
       you: {
         id: pid,
         name: me.name,
-        avatar: me.avatar || 'foxboy',
+        avatar: me.avatar || null,
         heldCard: me.heldCard,
         savedSpecialCards: me.savedSpecialCards || [],
         pendingFlipCount: me.pendingFlipCount || 0,
@@ -523,7 +525,7 @@ function broadcastRoomState(room, eventMeta = null) {
       opponent: {
         id: oppId,
         name: opp.name,
-        avatar: opp.avatar || 'foxboy',
+        avatar: opp.avatar || null,
         heldCard: opp.heldCard,
         savedSpecialCards: opp.savedSpecialCards || [],
         pendingFlipCount: opp.pendingFlipCount || 0,
@@ -778,7 +780,7 @@ async function handleFindMatch(ws, request) {
     const profile = await loadPlayerProfile(ws.uid);
     const playerName = cleanName(profile.username);
     ws.playerName = playerName;
-    ws.avatar = profile.avatar || 'foxboy';
+    ws.avatar = profile.avatar || null;
 
     // Klasik mod giriş ücreti 100 Altın kontrolü
     if (!economy.canEnterMatch(profile.coin)) {
@@ -860,7 +862,7 @@ function createMatchRoom(p1, p2) {
       [p1.ws.id]: {
         ws: p1.ws,
         name: p1.playerName,
-        avatar: p1.profile.avatar || 'foxboy',
+        avatar: p1.profile.avatar || null,
         uid: p1.profile.uid || '',
         docId: p1.profile.docId,
         startingCoins: Number(p1.profile.coin) || 0,
@@ -879,7 +881,7 @@ function createMatchRoom(p1, p2) {
       [p2.ws.id]: {
         ws: p2.ws,
         name: p2.playerName,
-        avatar: p2.profile.avatar || 'foxboy',
+        avatar: p2.profile.avatar || null,
         uid: p2.profile.uid || '',
         docId: p2.profile.docId,
         startingCoins: Number(p2.profile.coin) || 0,
@@ -923,9 +925,9 @@ function sendMatchFound(targetWs, opponentWs, roomState) {
     type: 'MATCH_FOUND',
     roomId: roomState.roomId,
     yourId: targetWs.id,
-    yourAvatar: me.avatar || 'foxboy',
+    yourAvatar: me.avatar || null,
     opponentName: opponentWs.playerName,
-    opponentAvatar: opp.avatar || 'foxboy',
+    opponentAvatar: opp.avatar || null,
     isYourTurn: roomState.turnPlayerId === targetWs.id,
     remainingMs: Math.max(0, roomState.endsAt - now),
     turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),

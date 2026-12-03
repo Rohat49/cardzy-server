@@ -1,13 +1,9 @@
 const http = require('http');
 const WebSocket = require('ws');
-const rawAdmin = require('firebase-admin');
+const admin = require('firebase-admin');
 const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
-
-const admin = rawAdmin && rawAdmin.apps
-  ? rawAdmin
-  : (rawAdmin && rawAdmin.default ? rawAdmin.default : rawAdmin);
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -17,6 +13,10 @@ const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
 const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
 const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
+
+// Eşleştirme: findBestPair eşleştiremezse, bu süreyi aşan oyuncular FIFO eşleştirilir
+const MATCH_RETRY_INTERVAL_MS = 2000;
+const FALLBACK_PAIR_AFTER_MS = 8000;
 
 // --- KLASİK MOD EKONOMİ SABİTLERİ ---
 const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
@@ -50,6 +50,7 @@ function parseServiceAccountEnv(rawEnv) {
   try {
     parsed = JSON.parse(rawEnv.trim());
   } catch (_) {
+    // Render env içinde satır sonları gerçek newline olarak girilmişse kaçışlayıp tekrar dene
     const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
     parsed = JSON.parse(sanitized);
   }
@@ -76,8 +77,7 @@ function parseServiceAccountEnv(rawEnv) {
 }
 
 try {
-  const hasApps = Array.isArray(admin.apps) && admin.apps.length > 0;
-  if (!hasApps) {
+  if (!admin.apps.length) {
     if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
       const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
       admin.initializeApp({
@@ -88,15 +88,11 @@ try {
     }
   }
   authReady = typeof admin.auth === 'function';
-  db = typeof admin.firestore === 'function' ? admin.firestore() : null;
-  if (db) {
-    console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
-  } else {
-    console.warn('⚠️ Firestore nesnesi alınamadı (bellek modu aktif)');
-  }
+  db = admin.firestore();
+  console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
 } catch (err) {
   console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
-  authReady = Array.isArray(admin.apps) && admin.apps.length > 0 && typeof admin.auth === 'function';
+  authReady = admin.apps.length > 0 && typeof admin.auth === 'function';
 }
 
 const memoryUserStore = new Map();
@@ -398,7 +394,12 @@ async function unchangedMatchEconomy(room) {
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
+    res.end(JSON.stringify({
+      status: 'ok',
+      service: 'cardzy-game-server',
+      queue: matchmakingQueue.length,
+      rooms: rooms.size,
+    }));
     return;
   }
   res.writeHead(404);
@@ -699,6 +700,8 @@ wss.on('connection', (ws) => {
   ws.id = randomUUID();
   ws.roomId = null;
   ws.isAlive = true;
+  ws.uid = null;
+  ws.authPromise = null;
 
   console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
 
@@ -718,11 +721,16 @@ wss.on('connection', (ws) => {
 
     switch (data.type) {
       case 'AUTHENTICATE':
-        handleSocketAuthentication(ws, data);
+        handleSocketAuthentication(ws, data).catch((err) => {
+          console.error(`[!] AUTHENTICATE beklenmeyen hata (${ws.id}): ${err.message}`);
+        });
         break;
 
       case 'FIND_MATCH':
-        handleFindMatch(ws, data);
+        handleFindMatch(ws, data).catch((err) => {
+          console.error(`[!] FIND_MATCH beklenmeyen hata (${ws.id}): ${err.message}`);
+          safeSend(ws, { type: 'ERROR', code: 'INTERNAL_ERROR', message: 'INTERNAL_ERROR' });
+        });
         break;
 
       case 'CANCEL_MATCH':
@@ -792,6 +800,13 @@ const heartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
+// Kuyrukta bekleyenleri düzenli aralıkla tekrar eşleştirmeyi dene
+// (findBestPair ilk denemede null dönerse kimse tekrar tetiklemiyordu)
+const matchRetryTimer = setInterval(() => {
+  if (matchmakingQueue.length >= 2) tryMatch();
+}, MATCH_RETRY_INTERVAL_MS);
+wss.on('close', () => clearInterval(matchRetryTimer));
+
 async function verifyClientAuth(request) {
   if (typeof request?.idToken === 'string' && request.idToken.trim()) {
     if (!authReady || typeof admin.auth !== 'function') {
@@ -804,6 +819,7 @@ async function verifyClientAuth(request) {
     return decoded.uid;
   }
 
+  // Bellek modunda fallback uid desteği (production'da idToken gönderilmesi beklenir)
   if (!db && typeof request?.uid === 'string' && request.uid.trim()) {
     return request.uid.trim();
   }
@@ -812,11 +828,20 @@ async function verifyClientAuth(request) {
 }
 
 async function handleSocketAuthentication(ws, request) {
-  try {
+  // FIND_MATCH, devam eden doğrulamayı bekleyebilsin diye promise'i sakla
+  const authPromise = (async () => {
     const uid = await verifyClientAuth(request);
     ws.uid = uid;
+    return uid;
+  })();
+  ws.authPromise = authPromise;
+
+  try {
+    const uid = await authPromise;
+    console.log(`[🔐] Doğrulandı: ${ws.id} -> uid=${uid}`);
     safeSend(ws, { type: 'AUTHENTICATED', uid });
   } catch (err) {
+    console.error(`[!] Auth hatası (${ws.id}): ${err.message}`);
     safeSend(ws, {
       type: 'ERROR',
       code: 'AUTH_REQUIRED',
@@ -826,16 +851,28 @@ async function handleSocketAuthentication(ws, request) {
 }
 
 async function handleFindMatch(ws, request) {
+  console.log(`[>] FIND_MATCH geldi: ${ws.id}`);
+
   if (ws.roomId) {
+    console.warn(`[!] ALREADY_IN_ROOM: ${ws.id}`);
     safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
     return;
   }
-  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
+  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) {
+    console.log(`[>] Zaten kuyrukta (aynı soket): ${ws.id}`);
+    safeSend(ws, { type: 'SEARCHING' });
+    return;
+  }
 
   if (!ws.uid) {
     try {
-      ws.uid = await verifyClientAuth(request);
+      if (ws.authPromise) {
+        await ws.authPromise; // devam eden AUTHENTICATE'i bekle
+      } else {
+        ws.uid = await verifyClientAuth(request);
+      }
     } catch (err) {
+      console.error(`[!] FIND_MATCH auth hatası (${ws.id}): ${err.message}`);
       safeSend(ws, {
         type: 'ERROR',
         code: 'AUTH_REQUIRED',
@@ -865,13 +902,35 @@ async function handleFindMatch(ws, request) {
     const uidAlreadyPlaying = [...rooms.values()].some((room) =>
       Object.values(room.players).some((player) => player.uid === ws.uid),
     );
-    const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
-    if (uidAlreadyPlaying || uidAlreadyQueued) {
-      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
+    if (uidAlreadyPlaying) {
+      console.warn(`[!] ALREADY_MATCHING (oyunda): uid=${ws.uid}`);
+      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten bir oyundasın.' });
       return;
     }
 
-    if (ws.readyState !== WebSocket.OPEN) return;
+    // Aynı hesabın eski (ölü/askıda) kuyruk kaydı varsa sil, yenisini al.
+    const staleEntries = matchmakingQueue.filter(
+      (p) => p.uid === ws.uid && p.ws.id !== ws.id,
+    );
+    if (staleEntries.length > 0) {
+      console.log(`[♻️] Aynı hesabın eski kuyruk kaydı temizleniyor: uid=${ws.uid} (${staleEntries.length})`);
+      matchmakingQueue = matchmakingQueue.filter(
+        (p) => !(p.uid === ws.uid && p.ws.id !== ws.id),
+      );
+      for (const stale of staleEntries) {
+        try {
+          stale.ws.terminate();
+        } catch (_) {}
+      }
+    }
+
+    if (ws.readyState !== WebSocket.OPEN) {
+      console.warn(`[!] Soket kapandı, kuyruğa alınmadı: ${ws.id}`);
+      return;
+    }
+
+    // await sonrası tekrar kontrol (aynı soketten iki FIND_MATCH yarışı)
+    if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
 
     matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
     safeSend(ws, {
@@ -885,21 +944,54 @@ async function handleFindMatch(ws, request) {
     tryMatch();
   } catch (err) {
     console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
-    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
+    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: err.message || 'PROFILE_LOAD_FAILED' });
   }
 }
 
-async function tryMatch() {
-  matchmakingQueue = matchmakingQueue.filter((p) => p.ws.readyState === WebSocket.OPEN);
+let matchingInProgress = false;
 
-  while (matchmakingQueue.length >= 2) {
-    const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
-    if (!pair) return;
-    const [first, second] = [pair.firstIndex, pair.secondIndex].sort((a, b) => b - a);
-    const player2 = matchmakingQueue.splice(second, 1)[0];
-    const player1 = matchmakingQueue.splice(first, 1)[0];
+function tryMatch() {
+  if (matchingInProgress) return;
+  matchingInProgress = true;
 
-    createMatchRoom(player1, player2);
+  try {
+    matchmakingQueue = matchmakingQueue.filter((p) => p.ws.readyState === WebSocket.OPEN);
+
+    while (matchmakingQueue.length >= 2) {
+      let pair = null;
+      try {
+        pair = intelligence.findBestPair(matchmakingQueue, Date.now());
+      } catch (err) {
+        console.error(`[!] findBestPair hatası: ${err.message}`);
+      }
+
+      const pairValid =
+        pair &&
+        Number.isInteger(pair.firstIndex) &&
+        Number.isInteger(pair.secondIndex) &&
+        pair.firstIndex !== pair.secondIndex &&
+        matchmakingQueue[pair.firstIndex] &&
+        matchmakingQueue[pair.secondIndex];
+
+      if (!pairValid) {
+        // Yedek: en eski oyuncu yeterince beklediyse, sıradaki ilk iki oyuncuyu eşleştir
+        const oldestWait = Date.now() - matchmakingQueue[0].queuedAt;
+        if (oldestWait >= FALLBACK_PAIR_AFTER_MS) {
+          console.log(`[⚠️] findBestPair eşleştirmedi, ${Math.round(oldestWait / 1000)} sn bekleyenler için FIFO eşleşme uygulanıyor.`);
+          pair = { firstIndex: 0, secondIndex: 1 };
+        } else {
+          return;
+        }
+      }
+
+      const [first, second] = [pair.firstIndex, pair.secondIndex].sort((a, b) => b - a);
+      const player2 = matchmakingQueue.splice(second, 1)[0];
+      const player1 = matchmakingQueue.splice(first, 1)[0];
+
+      createMatchRoom(player1, player2);
+    }
+  } finally {
+    matchingInProgress = false;
   }
 }
 

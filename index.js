@@ -122,6 +122,7 @@ async function loadPlayerProfile(uid) {
     uid,
     docId: playerDoc.id,
     username: raw.username || 'Player',
+    avatar: typeof raw.avatar === 'string' ? raw.avatar : intelligence.PLAYER_DEFAULTS.avatar,
     coin: typeof raw.coin === 'number' ? raw.coin : 1000,
     diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
     winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
@@ -763,6 +764,7 @@ async function handleFindMatch(ws, request) {
     const profile = await loadPlayerProfile(ws.uid);
     const playerName = cleanName(profile.username);
     ws.playerName = playerName;
+    ws.avatar = profile.avatar || 'foxboy';
 
     // Klasik mod giriş ücreti 100 Altın kontrolü
     if (profile.coin < CLASSIC_ENTRY_FEE) {
@@ -924,6 +926,7 @@ function sendMatchFound(targetWs, opponentWs, roomState) {
     roomId: roomState.roomId,
     yourId: targetWs.id,
     opponentName: opponentWs.playerName,
+    opponentAvatar: opponentWs.avatar || 'foxboy',
     isYourTurn: roomState.turnPlayerId === targetWs.id,
     remainingMs: Math.max(0, roomState.endsAt - now),
     turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),

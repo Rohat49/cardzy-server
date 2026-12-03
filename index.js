@@ -1,9 +1,13 @@
 const http = require('http');
 const WebSocket = require('ws');
-const admin = require('firebase-admin');
+const rawAdmin = require('firebase-admin');
 const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
+
+const admin = rawAdmin && rawAdmin.apps
+  ? rawAdmin
+  : (rawAdmin && rawAdmin.default ? rawAdmin.default : rawAdmin);
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -46,7 +50,6 @@ function parseServiceAccountEnv(rawEnv) {
   try {
     parsed = JSON.parse(rawEnv.trim());
   } catch (_) {
-    // Render env içinde satır sonları gerçek newline olarak girilmişse kaçışlayıp tekrar dene
     const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
     parsed = JSON.parse(sanitized);
   }
@@ -73,7 +76,8 @@ function parseServiceAccountEnv(rawEnv) {
 }
 
 try {
-  if (!admin.apps.length) {
+  const hasApps = Array.isArray(admin.apps) && admin.apps.length > 0;
+  if (!hasApps) {
     if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
       const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
       admin.initializeApp({
@@ -84,11 +88,15 @@ try {
     }
   }
   authReady = typeof admin.auth === 'function';
-  db = admin.firestore();
-  console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
+  db = typeof admin.firestore === 'function' ? admin.firestore() : null;
+  if (db) {
+    console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
+  } else {
+    console.warn('⚠️ Firestore nesnesi alınamadı (bellek modu aktif)');
+  }
 } catch (err) {
   console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
-  authReady = admin.apps.length > 0 && typeof admin.auth === 'function';
+  authReady = Array.isArray(admin.apps) && admin.apps.length > 0 && typeof admin.auth === 'function';
 }
 
 const memoryUserStore = new Map();
@@ -796,7 +804,6 @@ async function verifyClientAuth(request) {
     return decoded.uid;
   }
 
-  // Bellek modunda fallback uid desteği (production'da idToken gönderilmesi beklenir)
   if (!db && typeof request?.uid === 'string' && request.uid.trim()) {
     return request.uid.trim();
   }

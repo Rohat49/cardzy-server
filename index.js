@@ -3,6 +3,7 @@ const WebSocket = require('ws');
 const admin = require('firebase-admin');
 const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
+const economy = require('./economy');
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -14,10 +15,7 @@ const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
 
 // --- KLASİK MOD EKONOMİ SABİTLERİ ---
-const CLASSIC_ENTRY_FEE = 100; // Giriş ücreti: 100 Altın
-const CLASSIC_WIN_REWARD = 180; // Galibiyet ödülü: 180 Altın
-const STREAK_TARGET = 3; // 3 maç üst üste galibiyet hedefi
-const STREAK_BONUS_GOLD = 300; // 3. maç bonusu: +300 Altın (sonrasında sıfırlanır)
+const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
 const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
 const AD_POLICY_CONFIG = Object.freeze({
   ...intelligence.DEFAULT_AD_CONFIG,
@@ -100,9 +98,20 @@ async function loadPlayerProfile(uid) {
     return existing;
   }
 
-  const query = await db.collection('users').where('uid', '==', uid).limit(1).get();
-  if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
-  const playerDoc = query.docs[0];
+  const indexRef = db.collection('_player_index').doc(uid);
+  const indexSnap = await indexRef.get();
+  const indexedId = indexSnap.data()?.playerId;
+  let playerDoc = null;
+  if (typeof indexedId === 'string' && indexedId) {
+    const indexed = await db.collection('users').doc(indexedId).get();
+    if (indexed.exists && indexed.data()?.uid === uid) playerDoc = indexed;
+  }
+  if (!playerDoc) {
+    const query = await db.collection('users').where('uid', '==', uid).limit(5).get();
+    if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    playerDoc = query.docs.find((doc) => doc.id === indexedId) || query.docs[0];
+    await indexRef.set({ playerId: playerDoc.id }, { merge: true });
+  }
   const userRef = playerDoc.ref;
   const snap = playerDoc;
 
@@ -165,55 +174,6 @@ async function loadPlayerProfile(uid) {
   return profile;
 }
 
-// Maç giriş ücretini (100 Altın) atomik olarak düşer
-async function deductEntryFee(profile, fee = CLASSIC_ENTRY_FEE) {
-  if (!db) {
-    const p = memoryUserStore.get(profile.uid) || profile;
-    if (p.coin < fee) return { ok: false, coin: p.coin };
-    p.coin -= fee;
-    p.totalGamesStarted = (p.totalGamesStarted || 0) + 1;
-    return { ok: true, coin: p.coin };
-  }
-
-  const userRef = db.collection('users').doc(profile.docId);
-  return db.runTransaction(async (tx) => {
-    const doc = await tx.get(userRef);
-    const currentCoin = doc.exists && typeof doc.data().coin === 'number'
-      ? doc.data().coin
-      : 0;
-
-    if (currentCoin < fee) {
-      return { ok: false, coin: currentCoin };
-    }
-
-    const updatedCoin = currentCoin - fee;
-    tx.update(userRef, {
-      coin: updatedCoin,
-      totalGamesStarted: admin.firestore.FieldValue.increment(1),
-    });
-    return { ok: true, coin: updatedCoin };
-  });
-}
-
-async function refundEntryFee(profile, fee = CLASSIC_ENTRY_FEE) {
-  if (!db) {
-    const p = memoryUserStore.get(profile.uid) || profile;
-    p.coin = (p.coin || 0) + fee;
-    p.totalGamesStarted = Math.max(0, (p.totalGamesStarted || 1) - 1);
-    return p.coin;
-  }
-  const userRef = db.collection('users').doc(profile.docId);
-  return db.runTransaction(async (tx) => {
-    const doc = await tx.get(userRef);
-    if (!doc.exists) throw new Error('PLAYER_PROFILE_NOT_FOUND');
-    const data = doc.data();
-    const coin = Math.max(0, Number(data.coin) || 0) + fee;
-    const gamesStarted = Math.max(0, (Number(data.totalGamesStarted) || 0) - 1);
-    tx.update(userRef, { coin, totalGamesStarted: gamesStarted });
-    return coin;
-  });
-}
-
 // Idempotent server-owned economy and player-intelligence update.
 async function settleMatch(room, winnerId, reason) {
   const playerIds = Object.keys(room.players);
@@ -223,6 +183,7 @@ async function settleMatch(room, winnerId, reason) {
     const result = winnerId ? (winnerId === id ? 'WIN' : 'LOSS') : 'DRAW';
     return { id, player, opponent: room.players[opponentId], result };
   });
+  if (winnerId && !room.players[winnerId]) throw new Error('INVALID_WINNER');
   const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
   const byUid = {};
 
@@ -238,14 +199,14 @@ async function settleMatch(room, winnerId, reason) {
         opponentRating: entry.opponent.playerSkillRating,
         abandoned: isAbandoned,
       });
-      const bonus = entry.result === 'DRAW' ? CLASSIC_ENTRY_FEE : entry.result === 'WIN' ? CLASSIC_WIN_REWARD : 0;
-      const currentCoins = (profile.coin || 0) + bonus;
+      const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
+      const { currentCoins, netGoldDelta: appliedDelta } = coinOutcome;
       Object.assign(profile, stats, { coin: currentCoins });
       memoryUserStore.set(entry.player.uid, profile);
       byUid[entry.player.uid] = {
         currentCoins,
-        netGoldDelta: currentCoins - beforeCoins - CLASSIC_ENTRY_FEE,
-        goldEarned: bonus,
+        ...coinOutcome,
+        completedThreeStreak: false,
         ...stats,
       };
     }
@@ -253,13 +214,26 @@ async function settleMatch(room, winnerId, reason) {
   }
 
   const ledgerRef = db.collection('matchResults').doc(room.roomId);
-  const refs = entries.map(({ player }) => db.collection('users').doc(player.docId));
   return db.runTransaction(async (tx) => {
     const ledger = await tx.get(ledgerRef);
-    if (ledger.exists && ledger.data().economyByUid) return ledger.data().economyByUid;
+    const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
+    if (ledger.exists && cachedEconomy) return cachedEconomy;
 
+    const indexRefs = entries.map(({ player }) =>
+      db.collection('_player_index').doc(player.uid),
+    );
+    const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
+    const refs = entries.map(({ player }, index) => {
+      const playerId = indexSnapshots[index].data()?.playerId || player.docId;
+      return db.collection('users').doc(playerId);
+    });
     const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
-    const profiles = snapshots.map((snap) => snap.data() || {});
+    const profiles = snapshots.map((snap, index) => {
+      if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
+        throw new Error('PLAYER_PROFILE_NOT_FOUND');
+      }
+      return snap.data();
+    });
     const updated = [];
     for (let i = 0; i < entries.length; i += 1) {
       const { player, opponent, result } = entries[i];
@@ -267,21 +241,10 @@ async function settleMatch(room, winnerId, reason) {
       const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
       const beforeCoins = Math.max(0, Number(data.coin) || 0);
       const oldStreak = Math.max(0, Number(data.winStreak) || 0);
-      let goldEarned = result === 'DRAW' ? CLASSIC_ENTRY_FEE : result === 'WIN' ? CLASSIC_WIN_REWARD : 0;
-      let streakBonusEarned = 0;
-      let nextStreak = oldStreak;
-      if (result === 'WIN') {
-        nextStreak += 1;
-        if (nextStreak >= STREAK_TARGET) {
-          nextStreak = 0;
-          streakBonusEarned = STREAK_BONUS_GOLD;
-          goldEarned += streakBonusEarned;
-        }
-      } else if (result === 'LOSS') {
-        nextStreak = 0;
-      }
-      const currentCoins = beforeCoins + goldEarned;
-      const oldRank = calculateBracketRank(beforeCoins + CLASSIC_ENTRY_FEE, leagueCfg);
+      const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
+      const coinOutcome = economy.coinsForResult(result, beforeCoins);
+      const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
+      const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
       const newRank = calculateBracketRank(currentCoins, leagueCfg);
       const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
       const stats = intelligence.recordMatch(data, {
@@ -319,12 +282,12 @@ async function settleMatch(room, winnerId, reason) {
           leagueTier: payload.leagueTier,
           leagueName: leagueCfg.name,
           leagueTargetCoins: leagueCfg.targetCoins,
-          preMatchCoins: beforeCoins + CLASSIC_ENTRY_FEE,
+          preMatchCoins: beforeCoins,
           currentCoins,
-          netGoldDelta: currentCoins - beforeCoins - CLASSIC_ENTRY_FEE,
+          netGoldDelta,
           goldEarned,
-          streakBonusEarned,
-          completedThreeStreak: streakBonusEarned > 0,
+          goldLost,
+          completedThreeStreak: false,
           winStreak: nextStreak,
           playerSkillRating: stats.playerSkillRating,
           interstitialEligible: adDecision.allowed,
@@ -547,6 +510,7 @@ function broadcastRoomState(room, eventMeta = null) {
       you: {
         id: pid,
         name: me.name,
+        avatar: me.avatar || 'foxboy',
         heldCard: me.heldCard,
         savedSpecialCards: me.savedSpecialCards || [],
         pendingFlipCount: me.pendingFlipCount || 0,
@@ -559,6 +523,7 @@ function broadcastRoomState(room, eventMeta = null) {
       opponent: {
         id: oppId,
         name: opp.name,
+        avatar: opp.avatar || 'foxboy',
         heldCard: opp.heldCard,
         savedSpecialCards: opp.savedSpecialCards || [],
         pendingFlipCount: opp.pendingFlipCount || 0,
@@ -585,10 +550,30 @@ async function finishMatch(room, winnerId, reason) {
 
   const playerIds = Object.keys(room.players);
   let economyByUid = {};
-  try {
-    economyByUid = await settleMatch(room, winnerId, reason);
-  } catch (err) {
-    console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
+  let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
+  if (reason === 'OPPONENT_LEFT') {
+    economyByUid = await unchangedMatchEconomy(room);
+  } else {
+    try {
+      economyByUid = await settleMatch(room, effectiveWinnerId, reason);
+    } catch (err) {
+      console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
+      try {
+        const saved = db
+          ? await db.collection('matchResults').doc(room.roomId).get()
+          : null;
+        if (saved?.exists && saved.data()?.economyByUid) {
+          economyByUid = saved.data().economyByUid;
+        } else {
+          effectiveWinnerId = null;
+          economyByUid = await unchangedMatchEconomy(room);
+        }
+      } catch (recoveryError) {
+        console.error(`[!] Maç sonucu okunamadı (${room.roomId}):`, recoveryError.message);
+        effectiveWinnerId = null;
+        economyByUid = await unchangedMatchEconomy(room);
+      }
+    }
   }
 
   for (const pid of playerIds) {
@@ -600,8 +585,8 @@ async function finishMatch(room, winnerId, reason) {
     const oppOpen = opp.slots.filter((s) => s.revealed).length;
 
     let result = 'DRAW';
-    if (winnerId) {
-      result = winnerId === pid ? 'WIN' : 'LOSE';
+    if (effectiveWinnerId) {
+      result = effectiveWinnerId === pid ? 'WIN' : 'LOSE';
     }
 
     const economySummary = economyByUid[me.uid] || null;
@@ -626,6 +611,35 @@ async function finishMatch(room, winnerId, reason) {
 
   rooms.delete(room.roomId);
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
+}
+
+async function unchangedMatchEconomy(room) {
+  const result = {};
+  for (const player of Object.values(room.players)) {
+    let currentCoins = Number(player.startingCoins) || 0;
+    if (db && player.uid) {
+      try {
+        const profile = await loadPlayerProfile(player.uid);
+        currentCoins = Number(profile.coin) || 0;
+      } catch (error) {
+        console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
+      }
+    } else if (!db && player.uid) {
+      currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
+    }
+    result[player.uid] = {
+      currentCoins,
+      netGoldDelta: 0,
+      goldEarned: 0,
+      goldLost: 0,
+      winStreak: Number(player.careerWinStreak) || 0,
+      completedThreeStreak: false,
+      leagueTier: player.leagueTier || 'BRONZE',
+      playerSkillRating: Number(player.playerSkillRating) || 1000,
+      voided: true,
+    };
+  }
+  return result;
 }
 
 wss.on('connection', (ws) => {
@@ -767,14 +781,23 @@ async function handleFindMatch(ws, request) {
     ws.avatar = profile.avatar || 'foxboy';
 
     // Klasik mod giriş ücreti 100 Altın kontrolü
-    if (profile.coin < CLASSIC_ENTRY_FEE) {
+    if (!economy.canEnterMatch(profile.coin)) {
       safeSend(ws, {
         type: 'INSUFFICIENT_COINS',
-        requiredCoins: CLASSIC_ENTRY_FEE,
+        requiredCoins: MINIMUM_MATCH_BALANCE,
         currentCoins: profile.coin,
         message: 'Klasik mod için en az 100 Altın gerekiyor.',
       });
-      console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${CLASSIC_ENTRY_FEE})`);
+      console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${MINIMUM_MATCH_BALANCE})`);
+      return;
+    }
+
+    const uidAlreadyPlaying = [...rooms.values()].some((room) =>
+      Object.values(room.players).some((player) => player.uid === ws.uid),
+    );
+    const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
+    if (uidAlreadyPlaying || uidAlreadyQueued) {
+      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING' });
       return;
     }
 
@@ -806,34 +829,7 @@ async function tryMatch() {
     const player2 = matchmakingQueue.splice(second, 1)[0];
     const player1 = matchmakingQueue.splice(first, 1)[0];
 
-    // Eşleşme anında her iki oyuncunun Firestore hesabından 100 Altın giriş ücreti kesilir
-    const fee1 = await deductEntryFee(player1.profile, CLASSIC_ENTRY_FEE);
-    if (!fee1.ok) {
-      safeSend(player1.ws, {
-        type: 'INSUFFICIENT_COINS',
-        requiredCoins: CLASSIC_ENTRY_FEE,
-        currentCoins: fee1.coin,
-      });
-      matchmakingQueue.push(player2);
-      continue;
-    }
-
-    const fee2 = await deductEntryFee(player2.profile, CLASSIC_ENTRY_FEE);
-    if (!fee2.ok) {
-      // 2. oyuncunun bakiyesi yetersizse 1. oyuncunun 100 altınını iade et ve kuyruğa geri al
-      await refundEntryFee(player1.profile, CLASSIC_ENTRY_FEE);
-      safeSend(player2.ws, {
-        type: 'INSUFFICIENT_COINS',
-        requiredCoins: CLASSIC_ENTRY_FEE,
-        currentCoins: fee2.coin,
-      });
-      matchmakingQueue.push(player1);
-      continue;
-    }
-
-    player1.profile.coin = fee1.coin;
-    player2.profile.coin = fee2.coin;
-
+    // 100 altın yalnızca giriş eşiğidir; eşleşmede bakiye düşürülmez.
     createMatchRoom(player1, player2);
   }
 }
@@ -864,10 +860,11 @@ function createMatchRoom(p1, p2) {
       [p1.ws.id]: {
         ws: p1.ws,
         name: p1.playerName,
+        avatar: p1.profile.avatar || 'foxboy',
         uid: p1.profile.uid || '',
         docId: p1.profile.docId,
+        startingCoins: Number(p1.profile.coin) || 0,
         playerSkillRating: p1.profile.playerSkillRating || 1000,
-        entryPaidCoins: CLASSIC_ENTRY_FEE,
         careerWinStreak: p1.profile.winStreak || 0,
         leagueTier: p1.profile.leagueTier || 'BRONZE',
         heldCard: null,
@@ -882,10 +879,11 @@ function createMatchRoom(p1, p2) {
       [p2.ws.id]: {
         ws: p2.ws,
         name: p2.playerName,
+        avatar: p2.profile.avatar || 'foxboy',
         uid: p2.profile.uid || '',
         docId: p2.profile.docId,
+        startingCoins: Number(p2.profile.coin) || 0,
         playerSkillRating: p2.profile.playerSkillRating || 1000,
-        entryPaidCoins: CLASSIC_ENTRY_FEE,
         careerWinStreak: p2.profile.winStreak || 0,
         leagueTier: p2.profile.leagueTier || 'BRONZE',
         heldCard: null,
@@ -910,7 +908,7 @@ function createMatchRoom(p1, p2) {
   p2.ws.roomId = roomId;
   rooms.set(roomId, roomState);
 
-  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName}) | Giriş: -100 Altın`);
+  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
 
   sendMatchFound(p1.ws, p2.ws, roomState);
   sendMatchFound(p2.ws, p1.ws, roomState);
@@ -925,15 +923,16 @@ function sendMatchFound(targetWs, opponentWs, roomState) {
     type: 'MATCH_FOUND',
     roomId: roomState.roomId,
     yourId: targetWs.id,
+    yourAvatar: me.avatar || 'foxboy',
     opponentName: opponentWs.playerName,
-    opponentAvatar: opponentWs.avatar || 'foxboy',
+    opponentAvatar: opp.avatar || 'foxboy',
     isYourTurn: roomState.turnPlayerId === targetWs.id,
     remainingMs: Math.max(0, roomState.endsAt - now),
     turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),
     turnDurationMs: TURN_DURATION_MS,
     deckCount: roomState.deck.length,
     slotCount: SLOT_COUNT,
-    entryFeePaid: me.entryPaidCoins,
+    coin: me.startingCoins,
     yourWinStreak: me.careerWinStreak,
     yourLeagueTier: me.leagueTier,
     yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),

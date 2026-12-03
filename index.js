@@ -1,6 +1,8 @@
 const http = require('http');
 const WebSocket = require('ws');
+const admin = require('firebase-admin');
 const { randomUUID } = require('crypto');
+const intelligence = require('./player_intelligence');
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -10,6 +12,339 @@ const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
 const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
 const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
+
+// --- KLASİK MOD EKONOMİ SABİTLERİ ---
+const CLASSIC_ENTRY_FEE = 100; // Giriş ücreti: 100 Altın
+const CLASSIC_WIN_REWARD = 180; // Galibiyet ödülü: 180 Altın
+const STREAK_TARGET = 3; // 3 maç üst üste galibiyet hedefi
+const STREAK_BONUS_GOLD = 300; // 3. maç bonusu: +300 Altın (sonrasında sıfırlanır)
+const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
+const AD_POLICY_CONFIG = Object.freeze({
+  ...intelligence.DEFAULT_AD_CONFIG,
+  minimumInterstitialIntervalSeconds: Number(process.env.AD_INTERSTITIAL_COOLDOWN_SECONDS) || intelligence.DEFAULT_AD_CONFIG.minimumInterstitialIntervalSeconds,
+  maximumInterstitialsPerSession: Number(process.env.AD_MAX_INTERSTITIALS_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumInterstitialsPerSession,
+  maximumRewardedAdsPerSession: Number(process.env.AD_MAX_REWARDED_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumRewardedAdsPerSession,
+});
+
+// --- HAFTALIK ALTIN LİG TABLOSU (Madalya WebP yolları şimdilik boş) ---
+const LEAGUES = [
+  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
+  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, medalWebp: '' },
+  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, medalWebp: '' },
+  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, medalWebp: '' },
+  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, medalWebp: '' },
+];
+
+// --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
+let db = null;
+try {
+  if (!admin.apps.length) {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+      });
+    } else {
+      admin.initializeApp();
+    }
+  }
+  db = admin.firestore();
+  console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
+} catch (err) {
+  console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
+}
+
+const memoryUserStore = new Map();
+
+function getLeagueIndex(leagueId) {
+  const idx = LEAGUES.findIndex((l) => l.id === leagueId);
+  return idx === -1 ? 0 : idx;
+}
+
+function getLeagueConfig(leagueId) {
+  return LEAGUES[getLeagueIndex(leagueId)];
+}
+
+// Pazartesi 00:00 UTC bazlı haftalık anahtar (örn: "2026-W48")
+function getCurrentWeekKey(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+// Oyuncunun altın miktarına göre 50 kişilik lig havuzundaki tahmini sırasını (1..50) hesaplar
+function calculateBracketRank(coins, leagueConfig) {
+  const target = leagueConfig.targetCoins;
+  const ratio = Math.max(0, Math.min(1.25, coins / target));
+  // 0 altından hedef altına doğru 50. sıradan 1. sıraya ilerler
+  const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
+  return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
+}
+
+// Firestore profilini Auth UID ile bulur; doküman ID'si kullanıcı adından bağımsızdır.
+async function loadPlayerProfile(uid) {
+  if (typeof uid !== 'string' || !uid) throw new Error('AUTH_REQUIRED');
+  const currentWeek = getCurrentWeekKey();
+
+  if (!db) {
+    const existing = memoryUserStore.get(uid) || {
+      ...intelligence.PLAYER_DEFAULTS,
+      username: 'Player', coin: 1000, diamond: 1, uid, winStreak: 0,
+      totalWins: 0, totalMatches: 0, totalLosses: 0, leagueTier: 'BRONZE',
+      leagueWeekKey: currentWeek, playerSkillRating: 1000,
+    };
+    memoryUserStore.set(uid, existing);
+    return existing;
+  }
+
+  const query = await db.collection('users').where('uid', '==', uid).limit(1).get();
+  if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+  const playerDoc = query.docs[0];
+  const userRef = playerDoc.ref;
+  const snap = playerDoc;
+
+  const raw = snap.data() || {};
+  const missing = intelligence.missingProfileFields(raw);
+  if (Object.keys(missing).length) {
+    await db.runTransaction(async (tx) => {
+      const latest = await tx.get(userRef);
+      const latestData = latest.data() || {};
+      const stillMissing = intelligence.missingProfileFields(latestData);
+      if (Object.keys(stillMissing).length) {
+        tx.set(userRef, stillMissing, { merge: true });
+      }
+    });
+  }
+  const profile = {
+    uid,
+    docId: playerDoc.id,
+    username: raw.username || 'Player',
+    coin: typeof raw.coin === 'number' ? raw.coin : 1000,
+    diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
+    winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
+    totalWins: typeof raw.totalWins === 'number' ? raw.totalWins : 0,
+    totalMatches: typeof raw.totalMatches === 'number' ? raw.totalMatches : 0,
+    totalLosses: typeof raw.totalLosses === 'number' ? raw.totalLosses : 0,
+    totalGamesStarted: typeof raw.totalGamesStarted === 'number' ? raw.totalGamesStarted : 0,
+    totalGamesCompleted: typeof raw.totalGamesCompleted === 'number' ? raw.totalGamesCompleted : 0,
+    playerSkillRating: typeof raw.playerSkillRating === 'number' ? raw.playerSkillRating : 1000,
+    consecutiveWins: typeof raw.consecutiveWins === 'number' ? raw.consecutiveWins : 0,
+    consecutiveLosses: typeof raw.consecutiveLosses === 'number' ? raw.consecutiveLosses : 0,
+    recentResults: Array.isArray(raw.recentResults) ? raw.recentResults.slice(-20) : [],
+    averageMatchDuration: typeof raw.averageMatchDuration === 'number' ? raw.averageMatchDuration : 0,
+    totalMatchDuration: typeof raw.totalMatchDuration === 'number' ? raw.totalMatchDuration : 0,
+    gamesAbandoned: typeof raw.gamesAbandoned === 'number' ? raw.gamesAbandoned : 0,
+    leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
+    leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
+  };
+
+  const updates = {};
+
+  if (profile.leagueWeekKey !== currentWeek) {
+    const currentIdx = getLeagueIndex(profile.leagueTier);
+    const currentCfg = LEAGUES[currentIdx];
+
+    if (profile.coin >= currentCfg.targetCoins && currentIdx < LEAGUES.length - 1) {
+      profile.leagueTier = LEAGUES[currentIdx + 1].id;
+      console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
+    }
+    profile.leagueWeekKey = currentWeek;
+    updates.leagueTier = profile.leagueTier;
+    updates.leagueWeekKey = currentWeek;
+  }
+
+  if (Object.keys(updates).length > 0) {
+    await userRef.set(updates, { merge: true });
+  }
+
+  profile.leagueIndex = getLeagueIndex(profile.leagueTier);
+  return profile;
+}
+
+// Maç giriş ücretini (100 Altın) atomik olarak düşer
+async function deductEntryFee(profile, fee = CLASSIC_ENTRY_FEE) {
+  if (!db) {
+    const p = memoryUserStore.get(profile.uid) || profile;
+    if (p.coin < fee) return { ok: false, coin: p.coin };
+    p.coin -= fee;
+    p.totalGamesStarted = (p.totalGamesStarted || 0) + 1;
+    return { ok: true, coin: p.coin };
+  }
+
+  const userRef = db.collection('users').doc(profile.docId);
+  return db.runTransaction(async (tx) => {
+    const doc = await tx.get(userRef);
+    const currentCoin = doc.exists && typeof doc.data().coin === 'number'
+      ? doc.data().coin
+      : 0;
+
+    if (currentCoin < fee) {
+      return { ok: false, coin: currentCoin };
+    }
+
+    const updatedCoin = currentCoin - fee;
+    tx.update(userRef, {
+      coin: updatedCoin,
+      totalGamesStarted: admin.firestore.FieldValue.increment(1),
+    });
+    return { ok: true, coin: updatedCoin };
+  });
+}
+
+async function refundEntryFee(profile, fee = CLASSIC_ENTRY_FEE) {
+  if (!db) {
+    const p = memoryUserStore.get(profile.uid) || profile;
+    p.coin = (p.coin || 0) + fee;
+    p.totalGamesStarted = Math.max(0, (p.totalGamesStarted || 1) - 1);
+    return p.coin;
+  }
+  const userRef = db.collection('users').doc(profile.docId);
+  return db.runTransaction(async (tx) => {
+    const doc = await tx.get(userRef);
+    if (!doc.exists) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    const data = doc.data();
+    const coin = Math.max(0, Number(data.coin) || 0) + fee;
+    const gamesStarted = Math.max(0, (Number(data.totalGamesStarted) || 0) - 1);
+    tx.update(userRef, { coin, totalGamesStarted: gamesStarted });
+    return coin;
+  });
+}
+
+// Idempotent server-owned economy and player-intelligence update.
+async function settleMatch(room, winnerId, reason) {
+  const playerIds = Object.keys(room.players);
+  const entries = playerIds.map((id) => {
+    const player = room.players[id];
+    const opponentId = playerIds.find((otherId) => otherId !== id);
+    const result = winnerId ? (winnerId === id ? 'WIN' : 'LOSS') : 'DRAW';
+    return { id, player, opponent: room.players[opponentId], result };
+  });
+  const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
+  const byUid = {};
+
+  if (!db) {
+    for (const entry of entries) {
+      const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
+      const beforeCoins = Number(profile.coin) || 0;
+      const isAbandoned = reason === 'OPPONENT_LEFT' && entry.result === 'LOSS';
+      const stats = intelligence.recordMatch(profile, {
+        result: entry.result,
+        durationSeconds,
+        opponentUid: entry.opponent.uid,
+        opponentRating: entry.opponent.playerSkillRating,
+        abandoned: isAbandoned,
+      });
+      const bonus = entry.result === 'DRAW' ? CLASSIC_ENTRY_FEE : entry.result === 'WIN' ? CLASSIC_WIN_REWARD : 0;
+      const currentCoins = (profile.coin || 0) + bonus;
+      Object.assign(profile, stats, { coin: currentCoins });
+      memoryUserStore.set(entry.player.uid, profile);
+      byUid[entry.player.uid] = {
+        currentCoins,
+        netGoldDelta: currentCoins - beforeCoins - CLASSIC_ENTRY_FEE,
+        goldEarned: bonus,
+        ...stats,
+      };
+    }
+    return byUid;
+  }
+
+  const ledgerRef = db.collection('matchResults').doc(room.roomId);
+  const refs = entries.map(({ player }) => db.collection('users').doc(player.docId));
+  return db.runTransaction(async (tx) => {
+    const ledger = await tx.get(ledgerRef);
+    if (ledger.exists && ledger.data().economyByUid) return ledger.data().economyByUid;
+
+    const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
+    const profiles = snapshots.map((snap) => snap.data() || {});
+    const updated = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const { player, opponent, result } = entries[i];
+      const data = profiles[i];
+      const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
+      const beforeCoins = Math.max(0, Number(data.coin) || 0);
+      const oldStreak = Math.max(0, Number(data.winStreak) || 0);
+      let goldEarned = result === 'DRAW' ? CLASSIC_ENTRY_FEE : result === 'WIN' ? CLASSIC_WIN_REWARD : 0;
+      let streakBonusEarned = 0;
+      let nextStreak = oldStreak;
+      if (result === 'WIN') {
+        nextStreak += 1;
+        if (nextStreak >= STREAK_TARGET) {
+          nextStreak = 0;
+          streakBonusEarned = STREAK_BONUS_GOLD;
+          goldEarned += streakBonusEarned;
+        }
+      } else if (result === 'LOSS') {
+        nextStreak = 0;
+      }
+      const currentCoins = beforeCoins + goldEarned;
+      const oldRank = calculateBracketRank(beforeCoins + CLASSIC_ENTRY_FEE, leagueCfg);
+      const newRank = calculateBracketRank(currentCoins, leagueCfg);
+      const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
+      const stats = intelligence.recordMatch(data, {
+        result,
+        durationSeconds,
+        opponentUid: opponent.uid,
+        opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
+        abandoned: isAbandoned,
+      });
+      stats.winStreak = nextStreak;
+      const payload = {
+        ...stats,
+        coin: currentCoins,
+        leagueTier: data.leagueTier || 'BRONZE',
+        lastMatchAt: admin.firestore.FieldValue.serverTimestamp(),
+        lastMatchResult: result,
+      };
+      if (isAbandoned) {
+        payload.adCooldownUntil = admin.firestore.Timestamp.fromMillis(
+          Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
+        );
+      }
+      tx.set(refs[i], payload, { merge: true });
+      const adDecision = intelligence.canShowInterstitial({
+        ...data,
+        consecutiveLosses: stats.consecutiveLosses,
+        adCooldownUntil: isAbandoned
+          ? Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000
+          : data.adCooldownUntil,
+      }, { matchFinished: true, config: AD_POLICY_CONFIG });
+      updated.push({
+        uid: player.uid,
+        economy: {
+          username: player.name,
+          leagueTier: payload.leagueTier,
+          leagueName: leagueCfg.name,
+          leagueTargetCoins: leagueCfg.targetCoins,
+          preMatchCoins: beforeCoins + CLASSIC_ENTRY_FEE,
+          currentCoins,
+          netGoldDelta: currentCoins - beforeCoins - CLASSIC_ENTRY_FEE,
+          goldEarned,
+          streakBonusEarned,
+          completedThreeStreak: streakBonusEarned > 0,
+          winStreak: nextStreak,
+          playerSkillRating: stats.playerSkillRating,
+          interstitialEligible: adDecision.allowed,
+          oldRank,
+          newRank,
+          rankDelta: oldRank - newRank,
+        },
+      });
+    }
+    for (const item of updated) byUid[item.uid] = item.economy;
+    tx.set(ledgerRef, {
+      roomId: room.roomId,
+      reason,
+      startedAt: admin.firestore.Timestamp.fromMillis(room.startedAt),
+      durationSeconds,
+      settledAt: admin.firestore.FieldValue.serverTimestamp(),
+      economyByUid: byUid,
+    });
+    return byUid;
+  });
+}
 
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
@@ -73,116 +408,11 @@ function ensureDeckHasCards(room) {
   }
 }
 
-// Adil Denge + Pity + Momentum Freni + Comeback Akıllı Kart Çekici
-function drawSmartCard(room, player, opponent) {
+// Each remaining card has equal probability. Player history never influences
+// deck order or match outcomes; a complete reshuffle happens only at deck reset.
+function drawRandomCard(room) {
   ensureDeckHasCards(room);
-
-  const elapsedSec = (Date.now() - room.startedAt) / 1000;
-  const closedSlotNumbers = new Set(
-    player.slots.filter((s) => !s.revealed).map((s) => s.slotIndex)
-  );
-  const myOpenCount = SLOT_COUNT - closedSlotNumbers.size;
-  const oppOpenCount = opponent.slots.filter((s) => s.revealed).length;
-  const dryStreak = player.dryStreak || 0;
-  const consecutiveHits = player.consecutiveHits || 0;
-  const leadDiff = oppOpenCount - myOpenCount; // Pozitif: oyuncu geride | Negatif: oyuncu önde
-  const mySavedCount = (player.savedSpecialCards || []).length;
-
-  // KATMAN 2: Pity Garantisi (Oyuncu 3 tur üst üste hiç yuva açamadıysa kapalı yuvasından garanti ver)
-  if (dryStreak >= 3 && closedSlotNumbers.size > 0) {
-    const guaranteedIdx = room.deck.findIndex(
-      (c) => c.type === 'NUMBER' && closedSlotNumbers.has(c.value)
-    );
-    if (guaranteedIdx !== -1) {
-      const [picked] = room.deck.splice(guaranteedIdx, 1);
-      console.log(`[🎯 PITY-GARANTİ] ${player.name} (dryStreak=${dryStreak}) -> ${picked.color} ${picked.value}`);
-      return picked;
-    }
-  }
-
-  const weights = room.deck.map((card) => {
-    if (isSpecialCard(card)) {
-      // Elinde zaten 2 veya daha fazla özel kart biriktirdiyse yenisini nadir ver
-      if (mySavedCount >= 2) return 0.12;
-      if (mySavedCount === 1) return 0.45;
-
-      // Rakibin henüz açık kartı yoksa özel kartı çok nadir ver
-      if (oppOpenCount === 0) return 0.20;
-
-      let specialWeight = 0.90;
-      if (oppOpenCount >= 3) {
-        specialWeight *= 1.45;
-      }
-      // Geride kalan oyuncuya geri dönüş (comeback) taktiği için +1 / +2 şansını artır
-      if (leadDiff >= 2 && oppOpenCount >= 2) {
-        specialWeight *= 1.80;
-      }
-      // Zaten açık ara önde olan oyuncuya ekstra bozucu kartı azalt
-      if (leadDiff <= -2) {
-        specialWeight *= 0.45;
-      }
-      return specialWeight;
-    }
-
-    const isUseful = closedSlotNumbers.has(card.value);
-    const isZeroOrNine = card.value === 0 || card.value === 9;
-    let w = 1.0;
-
-    if (isUseful) {
-      if (elapsedSec < 60) {
-        w *= 1.40;
-      } else if (elapsedSec < 105) {
-        w *= 1.25;
-      } else {
-        w *= 1.80;
-      }
-
-      if (dryStreak === 2) {
-        w *= 2.7;
-      } else if (dryStreak === 1) {
-        w *= 1.35;
-      }
-
-      // Geride kalan oyuncuya yakalama desteği
-      if (leadDiff >= 2) {
-        w *= 1.60;
-      }
-
-      // Momentum freni: Tek oyuncu üst üste seri yapıp açık ara fark açtıysa oyunu dengede tut
-      if (leadDiff <= -3) {
-        w *= 0.65;
-      } else if (consecutiveHits >= 2) {
-        w *= 0.78;
-      }
-    } else {
-      if (dryStreak >= 2) {
-        w *= isZeroOrNine ? 0.25 : 0.40;
-      } else if (leadDiff <= -3) {
-        w *= 1.30; // Öndeki oyuncunun seri hızını doğal biçimde dengele
-      } else if (elapsedSec >= 105) {
-        w *= 0.50;
-      } else if (isZeroOrNine) {
-        w *= 0.85;
-      }
-    }
-
-    return Math.max(0.05, w);
-  });
-
-  const totalWeight = weights.reduce((acc, val) => acc + val, 0);
-  let r = Math.random() * totalWeight;
-  let chosenIndex = 0;
-
-  for (let i = 0; i < weights.length; i++) {
-    r -= weights[i];
-    if (r <= 0) {
-      chosenIndex = i;
-      break;
-    }
-  }
-
-  const [drawn] = room.deck.splice(chosenIndex, 1);
-  return drawn;
+  return room.deck.pop();
 }
 
 function createInitialSlots(deck) {
@@ -339,7 +569,7 @@ function broadcastRoomState(room, eventMeta = null) {
   });
 }
 
-function finishMatch(room, winnerId, reason) {
+async function finishMatch(room, winnerId, reason) {
   if (!room || room.isFinished) return;
   room.isFinished = true;
 
@@ -353,7 +583,14 @@ function finishMatch(room, winnerId, reason) {
   }
 
   const playerIds = Object.keys(room.players);
-  playerIds.forEach((pid) => {
+  let economyByUid = {};
+  try {
+    economyByUid = await settleMatch(room, winnerId, reason);
+  } catch (err) {
+    console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
+  }
+
+  for (const pid of playerIds) {
     const me = room.players[pid];
     const oppId = playerIds.find((id) => id !== pid);
     const opp = room.players[oppId];
@@ -366,6 +603,8 @@ function finishMatch(room, winnerId, reason) {
       result = winnerId === pid ? 'WIN' : 'LOSE';
     }
 
+    const economySummary = economyByUid[me.uid] || null;
+
     safeSend(me.ws, {
       type: 'GAME_OVER',
       roomId: room.roomId,
@@ -375,12 +614,14 @@ function finishMatch(room, winnerId, reason) {
       opponentOpenCount: oppOpen,
       yourSlots: me.slots,
       opponentSlots: opp.slots,
+      economy: economySummary,
+      leagues: LEAGUES,
     });
 
     if (me.ws) {
       me.ws.roomId = null;
     }
-  });
+  }
 
   rooms.delete(room.roomId);
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
@@ -408,8 +649,12 @@ wss.on('connection', (ws) => {
     if (!data || typeof data !== 'object') return;
 
     switch (data.type) {
+      case 'AUTHENTICATE':
+        handleSocketAuthentication(ws, data);
+        break;
+
       case 'FIND_MATCH':
-        handleFindMatch(ws, data.playerName);
+        handleFindMatch(ws, data);
         break;
 
       case 'CANCEL_MATCH':
@@ -428,6 +673,28 @@ wss.on('connection', (ws) => {
       case 'REQUEST_STATE': {
         const room = rooms.get(ws.roomId);
         if (room) broadcastRoomState(room, { kind: 'SYNC' });
+        break;
+      }
+
+      case 'GET_PLAYER_PROFILE': {
+        if (!ws.uid) {
+          safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED' });
+          break;
+        }
+        loadPlayerProfile(ws.uid)
+          .then((profile) => {
+            const leagueCfg = getLeagueConfig(profile.leagueTier);
+            safeSend(ws, {
+              type: 'PLAYER_PROFILE',
+              profile,
+              league: leagueCfg,
+              rank: calculateBracketRank(profile.coin, leagueCfg),
+              leagues: LEAGUES,
+            });
+          })
+          .catch((err) => {
+            safeSend(ws, { type: 'ERROR', message: err.message });
+          });
         break;
       }
     }
@@ -457,29 +724,114 @@ const heartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
-function handleFindMatch(ws, rawName) {
+async function handleSocketAuthentication(ws, request) {
+  try {
+    if (!db || !admin.auth) throw new Error('AUTH_UNAVAILABLE');
+    const decoded = await admin.auth().verifyIdToken(request.idToken);
+    if (request.uid && request.uid !== decoded.uid) throw new Error('UID_MISMATCH');
+    ws.uid = decoded.uid;
+    safeSend(ws, { type: 'AUTHENTICATED', uid: decoded.uid });
+  } catch (err) {
+    safeSend(ws, {
+      type: 'ERROR',
+      code: 'AUTH_REQUIRED',
+      message: 'Oyuncu oturumu doğrulanamadı.',
+    });
+  }
+}
+
+async function handleFindMatch(ws, request) {
   if (ws.roomId) {
     safeSend(ws, { type: 'ERROR', message: 'ALREADY_IN_ROOM' });
     return;
   }
   if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
 
-  const playerName = cleanName(rawName);
-  ws.playerName = playerName;
-  matchmakingQueue.push({ ws, playerName });
+  if (!ws.uid) {
+    try {
+      if (!db || !admin.auth) throw new Error('AUTH_UNAVAILABLE');
+      const decoded = await admin.auth().verifyIdToken(request.idToken);
+      if (request.uid && request.uid !== decoded.uid) throw new Error('UID_MISMATCH');
+      ws.uid = decoded.uid;
+    } catch (err) {
+      safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED', message: 'Oyuncu oturumu doğrulanamadı.' });
+      return;
+    }
+  }
 
-  safeSend(ws, { type: 'SEARCHING' });
-  console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Bekleyen: ${matchmakingQueue.length})`);
+  try {
+    const profile = await loadPlayerProfile(ws.uid);
+    const playerName = cleanName(profile.username);
+    ws.playerName = playerName;
 
-  tryMatch();
+    // Klasik mod giriş ücreti 100 Altın kontrolü
+    if (profile.coin < CLASSIC_ENTRY_FEE) {
+      safeSend(ws, {
+        type: 'INSUFFICIENT_COINS',
+        requiredCoins: CLASSIC_ENTRY_FEE,
+        currentCoins: profile.coin,
+        message: 'Klasik mod için en az 100 Altın gerekiyor.',
+      });
+      console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${CLASSIC_ENTRY_FEE})`);
+      return;
+    }
+
+    if (ws.readyState !== WebSocket.OPEN) return;
+
+    matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
+    safeSend(ws, {
+      type: 'SEARCHING',
+      coin: profile.coin,
+      winStreak: profile.winStreak,
+      leagueTier: profile.leagueTier,
+    });
+    console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
+
+    tryMatch();
+  } catch (err) {
+    console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
+    safeSend(ws, { type: 'ERROR', message: 'PROFILE_LOAD_FAILED' });
+  }
 }
 
-function tryMatch() {
+async function tryMatch() {
   matchmakingQueue = matchmakingQueue.filter((p) => p.ws.readyState === WebSocket.OPEN);
 
   while (matchmakingQueue.length >= 2) {
-    const player1 = matchmakingQueue.shift();
-    const player2 = matchmakingQueue.shift();
+    const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
+    if (!pair) return;
+    const [first, second] = [pair.firstIndex, pair.secondIndex].sort((a, b) => b - a);
+    const player2 = matchmakingQueue.splice(second, 1)[0];
+    const player1 = matchmakingQueue.splice(first, 1)[0];
+
+    // Eşleşme anında her iki oyuncunun Firestore hesabından 100 Altın giriş ücreti kesilir
+    const fee1 = await deductEntryFee(player1.profile, CLASSIC_ENTRY_FEE);
+    if (!fee1.ok) {
+      safeSend(player1.ws, {
+        type: 'INSUFFICIENT_COINS',
+        requiredCoins: CLASSIC_ENTRY_FEE,
+        currentCoins: fee1.coin,
+      });
+      matchmakingQueue.push(player2);
+      continue;
+    }
+
+    const fee2 = await deductEntryFee(player2.profile, CLASSIC_ENTRY_FEE);
+    if (!fee2.ok) {
+      // 2. oyuncunun bakiyesi yetersizse 1. oyuncunun 100 altınını iade et ve kuyruğa geri al
+      await refundEntryFee(player1.profile, CLASSIC_ENTRY_FEE);
+      safeSend(player2.ws, {
+        type: 'INSUFFICIENT_COINS',
+        requiredCoins: CLASSIC_ENTRY_FEE,
+        currentCoins: fee2.coin,
+      });
+      matchmakingQueue.push(player1);
+      continue;
+    }
+
+    player1.profile.coin = fee1.coin;
+    player2.profile.coin = fee2.coin;
+
     createMatchRoom(player1, player2);
   }
 }
@@ -510,6 +862,12 @@ function createMatchRoom(p1, p2) {
       [p1.ws.id]: {
         ws: p1.ws,
         name: p1.playerName,
+        uid: p1.profile.uid || '',
+        docId: p1.profile.docId,
+        playerSkillRating: p1.profile.playerSkillRating || 1000,
+        entryPaidCoins: CLASSIC_ENTRY_FEE,
+        careerWinStreak: p1.profile.winStreak || 0,
+        leagueTier: p1.profile.leagueTier || 'BRONZE',
         heldCard: null,
         savedSpecialCards: [],
         pendingFlipCount: 0,
@@ -522,6 +880,12 @@ function createMatchRoom(p1, p2) {
       [p2.ws.id]: {
         ws: p2.ws,
         name: p2.playerName,
+        uid: p2.profile.uid || '',
+        docId: p2.profile.docId,
+        playerSkillRating: p2.profile.playerSkillRating || 1000,
+        entryPaidCoins: CLASSIC_ENTRY_FEE,
+        careerWinStreak: p2.profile.winStreak || 0,
+        leagueTier: p2.profile.leagueTier || 'BRONZE',
         heldCard: null,
         savedSpecialCards: [],
         pendingFlipCount: 0,
@@ -544,7 +908,7 @@ function createMatchRoom(p1, p2) {
   p2.ws.roomId = roomId;
   rooms.set(roomId, roomState);
 
-  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName}) Kalan Deste: ${deck.length}`);
+  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName}) | Giriş: -100 Altın`);
 
   sendMatchFound(p1.ws, p2.ws, roomState);
   sendMatchFound(p2.ws, p1.ws, roomState);
@@ -566,6 +930,9 @@ function sendMatchFound(targetWs, opponentWs, roomState) {
     turnDurationMs: TURN_DURATION_MS,
     deckCount: roomState.deck.length,
     slotCount: SLOT_COUNT,
+    entryFeePaid: me.entryPaidCoins,
+    yourWinStreak: me.careerWinStreak,
+    yourLeagueTier: me.leagueTier,
     yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
     opponentSlots: opp.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
   });
@@ -627,7 +994,7 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      const drawnCard = drawSmartCard(room, player, opponent);
+      const drawnCard = drawRandomCard(room);
       player.heldCard = drawnCard;
       player.placedThisTurn = false;
       console.log(`[DRAW] ${player.name} çekti: ${drawnCard.type} ${drawnCard.color} ${drawnCard.value} | Kalan: ${room.deck.length}`);
@@ -640,7 +1007,6 @@ function handleGameAction(ws, data) {
       break;
     }
 
-    // Çekilen +1 veya +2 kartını sağdaki yelpazeye ekler -> o el bitmiş olur, sıra rakibe geçer
     case 'KEEP_SPECIAL_CARD': {
       const held = player.heldCard;
       if (!isSpecialCard(held)) {
@@ -656,7 +1022,6 @@ function handleGameAction(ws, data) {
         player.savedSpecialCards = [];
       }
 
-      // En fazla 5 kart elde tutulabilir; doluysa en eskisini desteye karıştır
       if (player.savedSpecialCards.length >= 5) {
         const oldest = player.savedSpecialCards.shift();
         if (oldest) {
@@ -670,7 +1035,6 @@ function handleGameAction(ws, data) {
       player.placedThisTurn = false;
       player.consecutiveHits = 0;
 
-      // Bu el hakkı kullanılmış olur -> Sıra rakibe geçer
       room.turnPlayerId = opponentId;
       scheduleTurnTimer(room, 0);
 
@@ -685,7 +1049,6 @@ function handleGameAction(ws, data) {
       break;
     }
 
-    // Çekilen veya yelpazedeki +1 / +2 kartını aktive eder
     case 'ACTIVATE_SPECIAL_CARD': {
       const source = data.source === 'SAVED' ? 'SAVED' : 'HELD';
       const savedList = player.savedSpecialCards || [];
@@ -736,7 +1099,6 @@ function handleGameAction(ws, data) {
         player.specialFromHeld = true;
       }
 
-      // Kullanılan özel kart tekrar desteye karıştırılır
       room.deck.push(card);
       shuffleArray(room.deck);
 
@@ -752,7 +1114,6 @@ function handleGameAction(ws, data) {
       break;
     }
 
-    // Rakibin açık kartlarından birini seçip ters çevirir
     case 'FLIP_OPPONENT_SLOT': {
       if ((player.pendingFlipCount || 0) <= 0) {
         safeSend(ws, {
@@ -798,7 +1159,6 @@ function handleGameAction(ws, data) {
 
       console.log(`[FLIP] ${player.name}, ${opponent.name}'in ${targetSlotIndex}. kartını kapattı. Kalan seçim: ${player.pendingFlipCount}`);
 
-      // Tüm seçim hakları bittiyse: kart desteden çekilmiştiyse tur biter, elde tutulmuştuysa oyuncu kart çekebilir
       if (player.pendingFlipCount === 0 && player.specialFromHeld) {
         player.specialFromHeld = false;
         player.consecutiveHits = 0;

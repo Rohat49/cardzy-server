@@ -35,10 +35,47 @@ const LEAGUES = [
 
 // --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
 let db = null;
+let authReady = false;
+
+function parseServiceAccountEnv(rawEnv) {
+  if (typeof rawEnv !== 'string' || !rawEnv.trim()) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON ortam değişkeni boş veya tanımlı değil.');
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawEnv.trim());
+  } catch (_) {
+    // Render env içinde satır sonları gerçek newline olarak girilmişse kaçışlayıp tekrar dene
+    const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
+    parsed = JSON.parse(sanitized);
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON geçerli bir JSON nesnesi değil.');
+  }
+
+  if (typeof parsed.private_key === 'string' && parsed.private_key.length > 0) {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  } else {
+    throw new Error('Service account içinde private_key alanı eksik veya geçersiz.');
+  }
+
+  if (typeof parsed.client_email !== 'string' || !parsed.client_email.trim()) {
+    throw new Error('Service account içinde client_email alanı eksik.');
+  }
+
+  if (typeof parsed.project_id !== 'string' || !parsed.project_id.trim()) {
+    throw new Error('Service account içinde project_id alanı eksik.');
+  }
+
+  return parsed;
+}
+
 try {
   if (!admin.apps.length) {
     if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
       admin.initializeApp({
         credential: admin.credential.cert(serviceAccount),
       });
@@ -46,10 +83,12 @@ try {
       admin.initializeApp();
     }
   }
+  authReady = typeof admin.auth === 'function';
   db = admin.firestore();
   console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
 } catch (err) {
   console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
+  authReady = admin.apps.length > 0 && typeof admin.auth === 'function';
 }
 
 const memoryUserStore = new Map();
@@ -77,12 +116,10 @@ function getCurrentWeekKey(nowMs = Date.now()) {
 function calculateBracketRank(coins, leagueConfig) {
   const target = leagueConfig.targetCoins;
   const ratio = Math.max(0, Math.min(1.25, coins / target));
-  // 0 altından hedef altına doğru 50. sıradan 1. sıraya ilerler
   const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
   return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
 }
 
-// Firestore profilini Auth UID ile bulur; doküman ID'si kullanıcı adından bağımsızdır.
 async function loadPlayerProfile(uid) {
   if (typeof uid !== 'string' || !uid) throw new Error('AUTH_REQUIRED');
   const currentWeek = getCurrentWeekKey();
@@ -90,9 +127,17 @@ async function loadPlayerProfile(uid) {
   if (!db) {
     const existing = memoryUserStore.get(uid) || {
       ...intelligence.PLAYER_DEFAULTS,
-      username: 'Player', coin: 1000, diamond: 1, uid, winStreak: 0,
-      totalWins: 0, totalMatches: 0, totalLosses: 0, leagueTier: 'BRONZE',
-      leagueWeekKey: currentWeek, playerSkillRating: 1000,
+      username: 'Player',
+      coin: 1000,
+      diamond: 1,
+      uid,
+      winStreak: 0,
+      totalWins: 0,
+      totalMatches: 0,
+      totalLosses: 0,
+      leagueTier: 'BRONZE',
+      leagueWeekKey: currentWeek,
+      playerSkillRating: 1000,
     };
     memoryUserStore.set(uid, existing);
     return existing;
@@ -176,7 +221,6 @@ async function loadPlayerProfile(uid) {
   return profile;
 }
 
-// Idempotent server-owned economy and player-intelligence update.
 async function settleMatch(room, winnerId, reason) {
   const playerIds = Object.keys(room.players);
   const entries = playerIds.map((id) => {
@@ -202,7 +246,7 @@ async function settleMatch(room, winnerId, reason) {
         abandoned: isAbandoned,
       });
       const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
-      const { currentCoins, netGoldDelta: appliedDelta } = coinOutcome;
+      const { currentCoins } = coinOutcome;
       Object.assign(profile, stats, { coin: currentCoins });
       memoryUserStore.set(entry.player.uid, profile);
       byUid[entry.player.uid] = {
@@ -370,7 +414,6 @@ function shuffleArray(arr) {
   return arr;
 }
 
-// 0-9 arası 4 renkten 2'şer adet (80) + 4 renkten 1'er +1 (4) + 4 renkten 1'er +2 (4) = 88 kart
 function createFullDeck() {
   const deck = [];
   for (let copy = 0; copy < 2; copy++) {
@@ -405,8 +448,6 @@ function ensureDeckHasCards(room) {
   }
 }
 
-// Each remaining card has equal probability. Player history never influences
-// deck order or match outcomes; a complete reshuffle happens only at deck reset.
 function drawRandomCard(room) {
   ensureDeckHasCards(room);
   return room.deck.pop();
@@ -415,7 +456,7 @@ function drawRandomCard(room) {
 function createInitialSlots(deck) {
   const slots = [];
   for (let i = 1; i <= SLOT_COUNT; i++) {
-    let idx = deck.findIndex((c) => c.type === 'NUMBER');
+    const idx = deck.findIndex((c) => c.type === 'NUMBER');
     let card;
     if (idx !== -1) {
       [card] = deck.splice(idx, 1);
@@ -743,13 +784,31 @@ const heartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
+async function verifyClientAuth(request) {
+  if (typeof request?.idToken === 'string' && request.idToken.trim()) {
+    if (!authReady || typeof admin.auth !== 'function') {
+      throw new Error('AUTH_UNAVAILABLE');
+    }
+    const decoded = await admin.auth().verifyIdToken(request.idToken);
+    if (request.uid && request.uid !== decoded.uid) {
+      throw new Error('UID_MISMATCH');
+    }
+    return decoded.uid;
+  }
+
+  // Bellek modunda fallback uid desteği (production'da idToken gönderilmesi beklenir)
+  if (!db && typeof request?.uid === 'string' && request.uid.trim()) {
+    return request.uid.trim();
+  }
+
+  throw new Error('AUTH_REQUIRED');
+}
+
 async function handleSocketAuthentication(ws, request) {
   try {
-    if (!db || !admin.auth) throw new Error('AUTH_UNAVAILABLE');
-    const decoded = await admin.auth().verifyIdToken(request.idToken);
-    if (request.uid && request.uid !== decoded.uid) throw new Error('UID_MISMATCH');
-    ws.uid = decoded.uid;
-    safeSend(ws, { type: 'AUTHENTICATED', uid: decoded.uid });
+    const uid = await verifyClientAuth(request);
+    ws.uid = uid;
+    safeSend(ws, { type: 'AUTHENTICATED', uid });
   } catch (err) {
     safeSend(ws, {
       type: 'ERROR',
@@ -761,30 +820,30 @@ async function handleSocketAuthentication(ws, request) {
 
 async function handleFindMatch(ws, request) {
   if (ws.roomId) {
-    safeSend(ws, { type: 'ERROR', message: 'ALREADY_IN_ROOM' });
+    safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
     return;
   }
   if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
 
   if (!ws.uid) {
     try {
-      if (!db || !admin.auth) throw new Error('AUTH_UNAVAILABLE');
-      const decoded = await admin.auth().verifyIdToken(request.idToken);
-      if (request.uid && request.uid !== decoded.uid) throw new Error('UID_MISMATCH');
-      ws.uid = decoded.uid;
+      ws.uid = await verifyClientAuth(request);
     } catch (err) {
-      safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED', message: 'Oyuncu oturumu doğrulanamadı.' });
+      safeSend(ws, {
+        type: 'ERROR',
+        code: 'AUTH_REQUIRED',
+        message: 'Oyuncu oturumu doğrulanamadı.',
+      });
       return;
     }
   }
 
   try {
     const profile = await loadPlayerProfile(ws.uid);
-    const playerName = cleanName(profile.username);
+    const playerName = cleanName(request?.playerName || profile.username);
     ws.playerName = playerName;
     ws.avatar = profile.avatar || null;
 
-    // Klasik mod giriş ücreti 100 Altın kontrolü
     if (!economy.canEnterMatch(profile.coin)) {
       safeSend(ws, {
         type: 'INSUFFICIENT_COINS',
@@ -801,7 +860,7 @@ async function handleFindMatch(ws, request) {
     );
     const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
     if (uidAlreadyPlaying || uidAlreadyQueued) {
-      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING' });
+      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
       return;
     }
 
@@ -819,7 +878,7 @@ async function handleFindMatch(ws, request) {
     tryMatch();
   } catch (err) {
     console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
-    safeSend(ws, { type: 'ERROR', message: 'PROFILE_LOAD_FAILED' });
+    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
   }
 }
 
@@ -833,7 +892,6 @@ async function tryMatch() {
     const player2 = matchmakingQueue.splice(second, 1)[0];
     const player1 = matchmakingQueue.splice(first, 1)[0];
 
-    // 100 altın yalnızca giriş eşiğidir; eşleşmede bakiye düşürülmez.
     createMatchRoom(player1, player2);
   }
 }
@@ -1058,7 +1116,7 @@ function handleGameAction(ws, data) {
     case 'ACTIVATE_SPECIAL_CARD': {
       const source = data.source === 'SAVED' ? 'SAVED' : 'HELD';
       const savedList = player.savedSpecialCards || [];
-      let cardIndex = Number.isInteger(Number(data.cardIndex))
+      const cardIndex = Number.isInteger(Number(data.cardIndex))
         ? Number(data.cardIndex)
         : savedList.length - 1;
 

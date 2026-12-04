@@ -118,50 +118,30 @@ function resultWinRate(profile) {
   return total ? (Number(profile.totalWins) || 0) / total : 0;
 }
 
-function matchmakingTolerance(waitSeconds, config = {}) {
-  const initial = config.initialRatingRange ?? 120;
-  const perSecond = config.ratingRangePerWaitSecond ?? 8;
-  const maximum = config.maximumRatingRange ?? 800;
-  return Math.min(maximum, initial + Math.max(0, waitSeconds) * perSecond);
+function matchmakingTolerance() {
+  return Infinity;
 }
 
-function matchCompatibility(a, b, now = Date.now(), config = {}) {
+function matchCompatibility(a, b) {
+  if (!a || !b) return null;
   if (a.uid && b.uid && a.uid === b.uid) return null;
-  const aRating = Number(a.profile.playerSkillRating) || 1000;
-  const bRating = Number(b.profile.playerSkillRating) || 1000;
-  const aWait = Math.max(0, (now - a.queuedAt) / 1000);
-  const bWait = Math.max(0, (now - b.queuedAt) / 1000);
-  const tolerance = Math.max(
-    matchmakingTolerance(aWait, config),
-    matchmakingTolerance(bWait, config),
-  );
-  const ratingGap = Math.abs(aRating - bRating);
-  if (ratingGap > tolerance) return null;
-
-  const aMatches = Number(a.profile.totalMatches) || 0;
-  const bMatches = Number(b.profile.totalMatches) || 0;
-  const noviceMismatch = (aMatches < 10) !== (bMatches < 10);
-  const aLeague = Number(a.profile.leagueIndex) || 0;
-  const bLeague = Number(b.profile.leagueIndex) || 0;
-  const leagueGap = Math.abs(aLeague - bLeague);
-  if (noviceMismatch && Math.min(aWait, bWait) < (config.noviceGraceSeconds ?? 180)) return null;
-  if (leagueGap >= 3 && Math.min(aWait, bWait) < (config.largeLeagueGapGraceSeconds ?? 300)) return null;
-  const performanceGap = Math.abs(resultWinRate(a.profile) - resultWinRate(b.profile));
-  const score = ratingGap + leagueGap * 100 + performanceGap * 80 + (noviceMismatch ? 120 : 0);
-  return { score: score - Math.min(aWait, bWait) * 0.5, tolerance, ratingGap };
+  if (a.ws && b.ws && a.ws.id === b.ws.id) return null;
+  return { score: 0, tolerance: Infinity, ratingGap: 0 };
 }
 
-function findBestPair(queue, now = Date.now(), config = {}) {
-  let best = null;
+function findBestPair(queue) {
+  if (!Array.isArray(queue) || queue.length < 2) return null;
+
   for (let i = 0; i < queue.length; i += 1) {
     for (let j = i + 1; j < queue.length; j += 1) {
-      const compatibility = matchCompatibility(queue[i], queue[j], now, config);
-      if (compatibility && (!best || compatibility.score < best.compatibility.score)) {
-        best = { firstIndex: i, secondIndex: j, compatibility };
+      const compatibility = matchCompatibility(queue[i], queue[j]);
+      if (compatibility) {
+        return { firstIndex: i, secondIndex: j, compatibility };
       }
     }
   }
-  return best;
+
+  return null;
 }
 
 function canShowInterstitial(profile, {

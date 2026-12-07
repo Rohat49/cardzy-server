@@ -921,16 +921,21 @@ async function handleFindMatch(ws, request) {
 }
 
 function tryMatch() {
-  matchmakingQueue = matchmakingQueue.filter((p) => p.ws.readyState === WebSocket.OPEN);
+  matchmakingQueue = matchmakingQueue.filter((p) => p.ws && p.ws.readyState === WebSocket.OPEN);
 
   while (matchmakingQueue.length >= 2) {
     const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
     if (!pair) return;
-    const [first, second] = [pair.firstIndex, pair.secondIndex].sort((a, b) => b - a);
-    const player2 = matchmakingQueue.splice(second, 1)[0];
-    const player1 = matchmakingQueue.splice(first, 1)[0];
 
-    createMatchRoom(player1, player2);
+    const highIndex = Math.max(pair.firstIndex, pair.secondIndex);
+    const lowIndex = Math.min(pair.firstIndex, pair.secondIndex);
+
+    const player2 = matchmakingQueue.splice(highIndex, 1)[0];
+    const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
+
+    if (player1 && player2) {
+      createMatchRoom(player1, player2);
+    }
   }
 }
 

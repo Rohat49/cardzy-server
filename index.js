@@ -1,6 +1,9 @@
 const http = require('http');
 const WebSocket = require('ws');
 const admin = require('firebase-admin');
+const { getApps, initializeApp, cert } = require('firebase-admin/app');
+const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
+const { getAuth } = require('firebase-admin/auth');
 const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
@@ -35,6 +38,7 @@ const LEAGUES = [
 
 // --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
 let db = null;
+let firebaseAuth = null;
 let authReady = false;
 
 function parseServiceAccountEnv(rawEnv) {
@@ -73,23 +77,42 @@ function parseServiceAccountEnv(rawEnv) {
 }
 
 try {
-  if (!admin.apps.length) {
+  const existingApps = typeof getApps === 'function'
+    ? getApps()
+    : (Array.isArray(admin?.apps) ? admin.apps : []);
+
+  if (existingApps.length === 0) {
     if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
       const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
-      });
+      if (typeof initializeApp === 'function' && typeof cert === 'function') {
+        initializeApp({ credential: cert(serviceAccount) });
+      } else {
+        admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+      }
+    } else if (typeof initializeApp === 'function') {
+      initializeApp();
     } else {
       admin.initializeApp();
     }
   }
-  authReady = typeof admin.auth === 'function';
-  db = admin.firestore();
+
+  firebaseAuth = typeof getAuth === 'function'
+    ? getAuth()
+    : (typeof admin?.auth === 'function' ? admin.auth() : null);
+  authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
+
+  db = typeof getFirestore === 'function'
+    ? getFirestore()
+    : (typeof admin?.firestore === 'function' ? admin.firestore() : null);
+
   console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
 } catch (err) {
   console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
-  authReady = admin.apps.length > 0 && typeof admin.auth === 'function';
+  authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
 }
+
+const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin.firestore.FieldValue.serverTimestamp());
+const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admin.firestore.Timestamp.fromMillis(ms));
 
 const memoryUserStore = new Map();
 
@@ -305,11 +328,11 @@ async function settleMatch(room, winnerId, reason) {
         ...stats,
         coin: currentCoins,
         leagueTier: data.leagueTier || 'BRONZE',
-        lastMatchAt: admin.firestore.FieldValue.serverTimestamp(),
+        lastMatchAt: ServerTimestamp(),
         lastMatchResult: result,
       };
       if (isAbandoned) {
-        payload.adCooldownUntil = admin.firestore.Timestamp.fromMillis(
+        payload.adCooldownUntil = TimestampFromMillis(
           Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
         );
       }
@@ -348,9 +371,9 @@ async function settleMatch(room, winnerId, reason) {
     tx.set(ledgerRef, {
       roomId: room.roomId,
       reason,
-      startedAt: admin.firestore.Timestamp.fromMillis(room.startedAt),
+      startedAt: TimestampFromMillis(room.startedAt),
       durationSeconds,
-      settledAt: admin.firestore.FieldValue.serverTimestamp(),
+      settledAt: ServerTimestamp(),
       economyByUid: byUid,
     });
     return byUid;
@@ -786,10 +809,10 @@ wss.on('close', () => clearInterval(heartbeat));
 
 async function verifyClientAuth(request) {
   if (typeof request?.idToken === 'string' && request.idToken.trim()) {
-    if (!authReady || typeof admin.auth !== 'function') {
+    if (!authReady || !firebaseAuth) {
       throw new Error('AUTH_UNAVAILABLE');
     }
-    const decoded = await admin.auth().verifyIdToken(request.idToken);
+    const decoded = await firebaseAuth.verifyIdToken(request.idToken);
     if (request.uid && request.uid !== decoded.uid) {
       throw new Error('UID_MISMATCH');
     }

@@ -14,10 +14,6 @@ const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağ
 const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
 
-// Eşleştirme: findBestPair eşleştiremezse, bu süreyi aşan oyuncular FIFO eşleştirilir
-const MATCH_RETRY_INTERVAL_MS = 2000;
-const FALLBACK_PAIR_AFTER_MS = 8000;
-
 // --- KLASİK MOD EKONOMİ SABİTLERİ ---
 const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
 const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
@@ -394,12 +390,7 @@ async function unchangedMatchEconomy(room) {
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      status: 'ok',
-      service: 'cardzy-game-server',
-      queue: matchmakingQueue.length,
-      rooms: rooms.size,
-    }));
+    res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
     return;
   }
   res.writeHead(404);
@@ -700,8 +691,6 @@ wss.on('connection', (ws) => {
   ws.id = randomUUID();
   ws.roomId = null;
   ws.isAlive = true;
-  ws.uid = null;
-  ws.authPromise = null;
 
   console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
 
@@ -721,16 +710,11 @@ wss.on('connection', (ws) => {
 
     switch (data.type) {
       case 'AUTHENTICATE':
-        handleSocketAuthentication(ws, data).catch((err) => {
-          console.error(`[!] AUTHENTICATE beklenmeyen hata (${ws.id}): ${err.message}`);
-        });
+        handleSocketAuthentication(ws, data);
         break;
 
       case 'FIND_MATCH':
-        handleFindMatch(ws, data).catch((err) => {
-          console.error(`[!] FIND_MATCH beklenmeyen hata (${ws.id}): ${err.message}`);
-          safeSend(ws, { type: 'ERROR', code: 'INTERNAL_ERROR', message: 'INTERNAL_ERROR' });
-        });
+        handleFindMatch(ws, data);
         break;
 
       case 'CANCEL_MATCH':
@@ -800,13 +784,6 @@ const heartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
-// Kuyrukta bekleyenleri düzenli aralıkla tekrar eşleştirmeyi dene
-// (findBestPair ilk denemede null dönerse kimse tekrar tetiklemiyordu)
-const matchRetryTimer = setInterval(() => {
-  if (matchmakingQueue.length >= 2) tryMatch();
-}, MATCH_RETRY_INTERVAL_MS);
-wss.on('close', () => clearInterval(matchRetryTimer));
-
 async function verifyClientAuth(request) {
   if (typeof request?.idToken === 'string' && request.idToken.trim()) {
     if (!authReady || typeof admin.auth !== 'function') {
@@ -828,20 +805,11 @@ async function verifyClientAuth(request) {
 }
 
 async function handleSocketAuthentication(ws, request) {
-  // FIND_MATCH, devam eden doğrulamayı bekleyebilsin diye promise'i sakla
-  const authPromise = (async () => {
+  try {
     const uid = await verifyClientAuth(request);
     ws.uid = uid;
-    return uid;
-  })();
-  ws.authPromise = authPromise;
-
-  try {
-    const uid = await authPromise;
-    console.log(`[🔐] Doğrulandı: ${ws.id} -> uid=${uid}`);
     safeSend(ws, { type: 'AUTHENTICATED', uid });
   } catch (err) {
-    console.error(`[!] Auth hatası (${ws.id}): ${err.message}`);
     safeSend(ws, {
       type: 'ERROR',
       code: 'AUTH_REQUIRED',
@@ -851,28 +819,16 @@ async function handleSocketAuthentication(ws, request) {
 }
 
 async function handleFindMatch(ws, request) {
-  console.log(`[>] FIND_MATCH geldi: ${ws.id}`);
-
   if (ws.roomId) {
-    console.warn(`[!] ALREADY_IN_ROOM: ${ws.id}`);
     safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
     return;
   }
-  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) {
-    console.log(`[>] Zaten kuyrukta (aynı soket): ${ws.id}`);
-    safeSend(ws, { type: 'SEARCHING' });
-    return;
-  }
+  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
 
   if (!ws.uid) {
     try {
-      if (ws.authPromise) {
-        await ws.authPromise; // devam eden AUTHENTICATE'i bekle
-      } else {
-        ws.uid = await verifyClientAuth(request);
-      }
+      ws.uid = await verifyClientAuth(request);
     } catch (err) {
-      console.error(`[!] FIND_MATCH auth hatası (${ws.id}): ${err.message}`);
       safeSend(ws, {
         type: 'ERROR',
         code: 'AUTH_REQUIRED',
@@ -902,35 +858,13 @@ async function handleFindMatch(ws, request) {
     const uidAlreadyPlaying = [...rooms.values()].some((room) =>
       Object.values(room.players).some((player) => player.uid === ws.uid),
     );
-    if (uidAlreadyPlaying) {
-      console.warn(`[!] ALREADY_MATCHING (oyunda): uid=${ws.uid}`);
-      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten bir oyundasın.' });
+    const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
+    if (uidAlreadyPlaying || uidAlreadyQueued) {
+      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
       return;
     }
 
-    // Aynı hesabın eski (ölü/askıda) kuyruk kaydı varsa sil, yenisini al.
-    const staleEntries = matchmakingQueue.filter(
-      (p) => p.uid === ws.uid && p.ws.id !== ws.id,
-    );
-    if (staleEntries.length > 0) {
-      console.log(`[♻️] Aynı hesabın eski kuyruk kaydı temizleniyor: uid=${ws.uid} (${staleEntries.length})`);
-      matchmakingQueue = matchmakingQueue.filter(
-        (p) => !(p.uid === ws.uid && p.ws.id !== ws.id),
-      );
-      for (const stale of staleEntries) {
-        try {
-          stale.ws.terminate();
-        } catch (_) {}
-      }
-    }
-
-    if (ws.readyState !== WebSocket.OPEN) {
-      console.warn(`[!] Soket kapandı, kuyruğa alınmadı: ${ws.id}`);
-      return;
-    }
-
-    // await sonrası tekrar kontrol (aynı soketten iki FIND_MATCH yarışı)
-    if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
+    if (ws.readyState !== WebSocket.OPEN) return;
 
     matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
     safeSend(ws, {
@@ -944,54 +878,21 @@ async function handleFindMatch(ws, request) {
     tryMatch();
   } catch (err) {
     console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
-    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: err.message || 'PROFILE_LOAD_FAILED' });
+    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
   }
 }
 
-let matchingInProgress = false;
-
 function tryMatch() {
-  if (matchingInProgress) return;
-  matchingInProgress = true;
+  matchmakingQueue = matchmakingQueue.filter((p) => p.ws.readyState === WebSocket.OPEN);
 
-  try {
-    matchmakingQueue = matchmakingQueue.filter((p) => p.ws.readyState === WebSocket.OPEN);
+  while (matchmakingQueue.length >= 2) {
+    const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
+    if (!pair) return;
+    const [first, second] = [pair.firstIndex, pair.secondIndex].sort((a, b) => b - a);
+    const player2 = matchmakingQueue.splice(second, 1)[0];
+    const player1 = matchmakingQueue.splice(first, 1)[0];
 
-    while (matchmakingQueue.length >= 2) {
-      let pair = null;
-      try {
-        pair = intelligence.findBestPair(matchmakingQueue, Date.now());
-      } catch (err) {
-        console.error(`[!] findBestPair hatası: ${err.message}`);
-      }
-
-      const pairValid =
-        pair &&
-        Number.isInteger(pair.firstIndex) &&
-        Number.isInteger(pair.secondIndex) &&
-        pair.firstIndex !== pair.secondIndex &&
-        matchmakingQueue[pair.firstIndex] &&
-        matchmakingQueue[pair.secondIndex];
-
-      if (!pairValid) {
-        // Yedek: en eski oyuncu yeterince beklediyse, sıradaki ilk iki oyuncuyu eşleştir
-        const oldestWait = Date.now() - matchmakingQueue[0].queuedAt;
-        if (oldestWait >= FALLBACK_PAIR_AFTER_MS) {
-          console.log(`[⚠️] findBestPair eşleştirmedi, ${Math.round(oldestWait / 1000)} sn bekleyenler için FIFO eşleşme uygulanıyor.`);
-          pair = { firstIndex: 0, secondIndex: 1 };
-        } else {
-          return;
-        }
-      }
-
-      const [first, second] = [pair.firstIndex, pair.secondIndex].sort((a, b) => b - a);
-      const player2 = matchmakingQueue.splice(second, 1)[0];
-      const player1 = matchmakingQueue.splice(first, 1)[0];
-
-      createMatchRoom(player1, player2);
-    }
-  } finally {
-    matchingInProgress = false;
+    createMatchRoom(player1, player2);
   }
 }
 

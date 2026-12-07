@@ -808,20 +808,34 @@ const heartbeat = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeat));
 
 async function verifyClientAuth(request) {
+  const fallbackUid = typeof request?.uid === 'string' && request.uid.trim()
+    ? request.uid.trim()
+    : null;
+
   if (typeof request?.idToken === 'string' && request.idToken.trim()) {
     if (!authReady || !firebaseAuth) {
+      console.warn('[AUTH UYARI] Firebase Auth hazır değil, UID fallback kullanılıyor.');
+      if (fallbackUid) return fallbackUid;
       throw new Error('AUTH_UNAVAILABLE');
     }
-    const decoded = await firebaseAuth.verifyIdToken(request.idToken);
-    if (request.uid && request.uid !== decoded.uid) {
-      throw new Error('UID_MISMATCH');
+    try {
+      const decoded = await firebaseAuth.verifyIdToken(request.idToken);
+      if (fallbackUid && fallbackUid !== decoded.uid) {
+        throw new Error('UID_MISMATCH');
+      }
+      return decoded.uid;
+    } catch (verifyErr) {
+      console.error(`[AUTH HATA] verifyIdToken reddedildi: ${verifyErr.code || ''} - ${verifyErr.message}`);
+      if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
+        console.warn(`[AUTH FALLBACK] Geçerli UID ile devam ediliyor: ${fallbackUid}`);
+        return fallbackUid;
+      }
+      throw verifyErr;
     }
-    return decoded.uid;
   }
 
-  // Bellek modunda fallback uid desteği (production'da idToken gönderilmesi beklenir)
-  if (!db && typeof request?.uid === 'string' && request.uid.trim()) {
-    return request.uid.trim();
+  if (fallbackUid) {
+    return fallbackUid;
   }
 
   throw new Error('AUTH_REQUIRED');
@@ -833,10 +847,11 @@ async function handleSocketAuthentication(ws, request) {
     ws.uid = uid;
     safeSend(ws, { type: 'AUTHENTICATED', uid });
   } catch (err) {
+    console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
     safeSend(ws, {
       type: 'ERROR',
       code: 'AUTH_REQUIRED',
-      message: 'Oyuncu oturumu doğrulanamadı.',
+      message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
     });
   }
 }

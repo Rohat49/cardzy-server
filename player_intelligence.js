@@ -125,30 +125,18 @@ function matchmakingTolerance(waitSeconds, config = {}) {
   return Math.min(maximum, initial + Math.max(0, waitSeconds) * perSecond);
 }
 
-function matchCompatibility(a, b, now = Date.now(), config = {}) {
+function matchCompatibility(a, b, now = Date.now(), _config = {}) {
   if (a.uid && b.uid && a.uid === b.uid) return null;
-  const aRating = Number(a.profile.playerSkillRating) || 1000;
-  const bRating = Number(b.profile.playerSkillRating) || 1000;
-  const aWait = Math.max(0, (now - a.queuedAt) / 1000);
-  const bWait = Math.max(0, (now - b.queuedAt) / 1000);
-  const tolerance = Math.max(
-    matchmakingTolerance(aWait, config),
-    matchmakingTolerance(bWait, config),
-  );
+  const aRating = Number(a.profile?.playerSkillRating) || 1000;
+  const bRating = Number(b.profile?.playerSkillRating) || 1000;
   const ratingGap = Math.abs(aRating - bRating);
-  if (ratingGap > tolerance) return null;
-
-  const aMatches = Number(a.profile.totalMatches) || 0;
-  const bMatches = Number(b.profile.totalMatches) || 0;
-  const noviceMismatch = (aMatches < 10) !== (bMatches < 10);
-  const aLeague = Number(a.profile.leagueIndex) || 0;
-  const bLeague = Number(b.profile.leagueIndex) || 0;
-  const leagueGap = Math.abs(aLeague - bLeague);
-  if (noviceMismatch && Math.min(aWait, bWait) < (config.noviceGraceSeconds ?? 180)) return null;
-  if (leagueGap >= 3 && Math.min(aWait, bWait) < (config.largeLeagueGapGraceSeconds ?? 300)) return null;
-  const performanceGap = Math.abs(resultWinRate(a.profile) - resultWinRate(b.profile));
-  const score = ratingGap + leagueGap * 100 + performanceGap * 80 + (noviceMismatch ? 120 : 0);
-  return { score: score - Math.min(aWait, bWait) * 0.5, tolerance, ratingGap };
+  const aWait = Math.max(0, (now - (a.queuedAt || now)) / 1000);
+  const bWait = Math.max(0, (now - (b.queuedAt || now)) / 1000);
+  return {
+    score: ratingGap - Math.min(aWait, bWait) * 0.5,
+    tolerance: Infinity,
+    ratingGap,
+  };
 }
 
 function findBestPair(queue, now = Date.now(), config = {}) {

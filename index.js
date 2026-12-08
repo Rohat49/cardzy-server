@@ -1,1453 +1,1524 @@
-const http = require('http');
-const WebSocket = require('ws');
-const admin = require('firebase-admin');
-const { getApps, initializeApp, cert } = require('firebase-admin/app');
-const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
-const { getAuth } = require('firebase-admin/auth');
-const { randomUUID } = require('crypto');
-const intelligence = require('./player_intelligence');
-const economy = require('./economy');
+  const http = require('http');
+  const WebSocket = require('ws');
+  const admin = require('firebase-admin');
+  const { getApps, initializeApp, cert } = require('firebase-admin/app');
+  const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
+  const { getAuth } = require('firebase-admin/auth');
+  const { randomUUID } = require('crypto');
+  const intelligence = require('./player_intelligence');
+  const economy = require('./economy');
 
-const PORT = process.env.PORT || 8080;
-const HEARTBEAT_INTERVAL_MS = 20000;
-const MAX_NAME_LENGTH = 16;
-const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
-const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
-const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
-const SLOT_COUNT = 8;
-const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
+  const PORT = process.env.PORT || 8080;
+  const HEARTBEAT_INTERVAL_MS = 20000;
+  const MAX_NAME_LENGTH = 16;
+  const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
+  const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
+  const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
+  const SLOT_COUNT = 8;
+  const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
+  const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
 
-// --- KLASİK MOD EKONOMİ SABİTLERİ ---
-const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
-const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
-const AD_POLICY_CONFIG = Object.freeze({
-  ...intelligence.DEFAULT_AD_CONFIG,
-  minimumInterstitialIntervalSeconds: Number(process.env.AD_INTERSTITIAL_COOLDOWN_SECONDS) || intelligence.DEFAULT_AD_CONFIG.minimumInterstitialIntervalSeconds,
-  maximumInterstitialsPerSession: Number(process.env.AD_MAX_INTERSTITIALS_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumInterstitialsPerSession,
-  maximumRewardedAdsPerSession: Number(process.env.AD_MAX_REWARDED_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumRewardedAdsPerSession,
-});
-
-// --- HAFTALIK ALTIN LİG TABLOSU (Madalya WebP yolları şimdilik boş) ---
-const LEAGUES = [
-  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
-  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, medalWebp: '' },
-  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, medalWebp: '' },
-  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, medalWebp: '' },
-  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, medalWebp: '' },
-];
-
-// --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
-let db = null;
-let firebaseAuth = null;
-let authReady = false;
-
-function parseServiceAccountEnv(rawEnv) {
-  if (typeof rawEnv !== 'string' || !rawEnv.trim()) {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON ortam değişkeni boş veya tanımlı değil.');
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(rawEnv.trim());
-  } catch (_) {
-    // Render env içinde satır sonları gerçek newline olarak girilmişse kaçışlayıp tekrar dene
-    const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
-    parsed = JSON.parse(sanitized);
-  }
-
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON geçerli bir JSON nesnesi değil.');
-  }
-
-  if (typeof parsed.private_key === 'string' && parsed.private_key.length > 0) {
-    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
-  } else {
-    throw new Error('Service account içinde private_key alanı eksik veya geçersiz.');
-  }
-
-  if (typeof parsed.client_email !== 'string' || !parsed.client_email.trim()) {
-    throw new Error('Service account içinde client_email alanı eksik.');
-  }
-
-  if (typeof parsed.project_id !== 'string' || !parsed.project_id.trim()) {
-    throw new Error('Service account içinde project_id alanı eksik.');
-  }
-
-  return parsed;
-}
-
-try {
-  const existingApps = typeof getApps === 'function'
-    ? getApps()
-    : (Array.isArray(admin?.apps) ? admin.apps : []);
-
-  if (existingApps.length === 0) {
-    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-      const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-      if (typeof initializeApp === 'function' && typeof cert === 'function') {
-        initializeApp({ credential: cert(serviceAccount) });
-      } else {
-        admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-      }
-    } else if (typeof initializeApp === 'function') {
-      initializeApp();
-    } else {
-      admin.initializeApp();
-    }
-  }
-
-  firebaseAuth = typeof getAuth === 'function'
-    ? getAuth()
-    : (typeof admin?.auth === 'function' ? admin.auth() : null);
-  authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
-
-  db = typeof getFirestore === 'function'
-    ? getFirestore()
-    : (typeof admin?.firestore === 'function' ? admin.firestore() : null);
-
-  console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
-} catch (err) {
-  console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
-  authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
-}
-
-const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin.firestore.FieldValue.serverTimestamp());
-const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admin.firestore.Timestamp.fromMillis(ms));
-
-const memoryUserStore = new Map();
-
-function getLeagueIndex(leagueId) {
-  const idx = LEAGUES.findIndex((l) => l.id === leagueId);
-  return idx === -1 ? 0 : idx;
-}
-
-function getLeagueConfig(leagueId) {
-  return LEAGUES[getLeagueIndex(leagueId)];
-}
-
-// Pazartesi 00:00 UTC bazlı haftalık anahtar (örn: "2026-W48")
-function getCurrentWeekKey(nowMs = Date.now()) {
-  const d = new Date(nowMs);
-  const dayNum = d.getUTCDay() || 7;
-  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
-  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
-  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
-}
-
-// Oyuncunun altın miktarına göre 50 kişilik lig havuzundaki tahmini sırasını (1..50) hesaplar
-function calculateBracketRank(coins, leagueConfig) {
-  const target = leagueConfig.targetCoins;
-  const ratio = Math.max(0, Math.min(1.25, coins / target));
-  const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
-  return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
-}
-
-async function loadPlayerProfile(uid) {
-  if (typeof uid !== 'string' || !uid) throw new Error('AUTH_REQUIRED');
-  const currentWeek = getCurrentWeekKey();
-
-  if (!db) {
-    const existing = memoryUserStore.get(uid) || {
-      ...intelligence.PLAYER_DEFAULTS,
-      username: 'Player',
-      coin: 1000,
-      diamond: 1,
-      uid,
-      winStreak: 0,
-      totalWins: 0,
-      totalMatches: 0,
-      totalLosses: 0,
-      leagueTier: 'BRONZE',
-      leagueWeekKey: currentWeek,
-      playerSkillRating: 1000,
-    };
-    memoryUserStore.set(uid, existing);
-    return existing;
-  }
-
-  const indexRef = db.collection('_player_index').doc(uid);
-  const indexSnap = await indexRef.get();
-  const indexedId = indexSnap.data()?.playerId;
-  let playerDoc = null;
-  if (typeof indexedId === 'string' && indexedId) {
-    const indexed = await db.collection('users').doc(indexedId).get();
-    if (indexed.exists && indexed.data()?.uid === uid) playerDoc = indexed;
-  }
-  if (!playerDoc) {
-    const query = await db.collection('users').where('uid', '==', uid).limit(5).get();
-    if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
-    playerDoc = query.docs.find((doc) => doc.id === indexedId) || query.docs[0];
-    await indexRef.set({ playerId: playerDoc.id }, { merge: true });
-  }
-  const userRef = playerDoc.ref;
-  const snap = playerDoc;
-
-  const raw = snap.data() || {};
-  const missing = intelligence.missingProfileFields(raw);
-  if (Object.keys(missing).length) {
-    await db.runTransaction(async (tx) => {
-      const latest = await tx.get(userRef);
-      const latestData = latest.data() || {};
-      const stillMissing = intelligence.missingProfileFields(latestData);
-      if (Object.keys(stillMissing).length) {
-        tx.set(userRef, stillMissing, { merge: true });
-      }
-    });
-  }
-  const profile = {
-    uid,
-    docId: playerDoc.id,
-    username: raw.username || 'Player',
-    avatar: typeof raw.avatar === 'string' && raw.avatar.trim()
-      ? raw.avatar.trim()
-      : null,
-    coin: typeof raw.coin === 'number' ? raw.coin : 1000,
-    diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
-    winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
-    totalWins: typeof raw.totalWins === 'number' ? raw.totalWins : 0,
-    totalMatches: typeof raw.totalMatches === 'number' ? raw.totalMatches : 0,
-    totalLosses: typeof raw.totalLosses === 'number' ? raw.totalLosses : 0,
-    totalGamesStarted: typeof raw.totalGamesStarted === 'number' ? raw.totalGamesStarted : 0,
-    totalGamesCompleted: typeof raw.totalGamesCompleted === 'number' ? raw.totalGamesCompleted : 0,
-    playerSkillRating: typeof raw.playerSkillRating === 'number' ? raw.playerSkillRating : 1000,
-    consecutiveWins: typeof raw.consecutiveWins === 'number' ? raw.consecutiveWins : 0,
-    consecutiveLosses: typeof raw.consecutiveLosses === 'number' ? raw.consecutiveLosses : 0,
-    recentResults: Array.isArray(raw.recentResults) ? raw.recentResults.slice(-20) : [],
-    averageMatchDuration: typeof raw.averageMatchDuration === 'number' ? raw.averageMatchDuration : 0,
-    totalMatchDuration: typeof raw.totalMatchDuration === 'number' ? raw.totalMatchDuration : 0,
-    gamesAbandoned: typeof raw.gamesAbandoned === 'number' ? raw.gamesAbandoned : 0,
-    leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
-    leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
-  };
-
-  const updates = {};
-
-  if (profile.leagueWeekKey !== currentWeek) {
-    const currentIdx = getLeagueIndex(profile.leagueTier);
-    const currentCfg = LEAGUES[currentIdx];
-
-    if (profile.coin >= currentCfg.targetCoins && currentIdx < LEAGUES.length - 1) {
-      profile.leagueTier = LEAGUES[currentIdx + 1].id;
-      console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
-    }
-    profile.leagueWeekKey = currentWeek;
-    updates.leagueTier = profile.leagueTier;
-    updates.leagueWeekKey = currentWeek;
-  }
-
-  if (Object.keys(updates).length > 0) {
-    await userRef.set(updates, { merge: true });
-  }
-
-  profile.leagueIndex = getLeagueIndex(profile.leagueTier);
-  return profile;
-}
-
-async function settleMatch(room, winnerId, reason) {
-  const playerIds = Object.keys(room.players);
-  const entries = playerIds.map((id) => {
-    const player = room.players[id];
-    const opponentId = playerIds.find((otherId) => otherId !== id);
-    const result = winnerId ? (winnerId === id ? 'WIN' : 'LOSS') : 'DRAW';
-    return { id, player, opponent: room.players[opponentId], result };
+  // --- KLASİK MOD EKONOMİ SABİTLERİ ---
+  const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
+  const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
+  const AD_POLICY_CONFIG = Object.freeze({
+    ...intelligence.DEFAULT_AD_CONFIG,
+    minimumInterstitialIntervalSeconds: Number(process.env.AD_INTERSTITIAL_COOLDOWN_SECONDS) || intelligence.DEFAULT_AD_CONFIG.minimumInterstitialIntervalSeconds,
+    maximumInterstitialsPerSession: Number(process.env.AD_MAX_INTERSTITIALS_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumInterstitialsPerSession,
+    maximumRewardedAdsPerSession: Number(process.env.AD_MAX_REWARDED_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumRewardedAdsPerSession,
   });
-  if (winnerId && !room.players[winnerId]) throw new Error('INVALID_WINNER');
-  const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
-  const byUid = {};
 
-  if (!db) {
-    for (const entry of entries) {
-      const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
-      const beforeCoins = Number(profile.coin) || 0;
-      const isAbandoned = reason === 'OPPONENT_LEFT' && entry.result === 'LOSS';
-      const stats = intelligence.recordMatch(profile, {
-        result: entry.result,
-        durationSeconds,
-        opponentUid: entry.opponent.uid,
-        opponentRating: entry.opponent.playerSkillRating,
-        abandoned: isAbandoned,
-      });
-      const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
-      const { currentCoins } = coinOutcome;
-      Object.assign(profile, stats, { coin: currentCoins });
-      memoryUserStore.set(entry.player.uid, profile);
-      byUid[entry.player.uid] = {
-        currentCoins,
-        ...coinOutcome,
-        completedThreeStreak: false,
-        ...stats,
-      };
+  // --- HAFTALIK ALTIN LİG TABLOSU (Madalya WebP yolları şimdilik boş) ---
+  const LEAGUES = [
+    { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
+    { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, medalWebp: '' },
+    { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, medalWebp: '' },
+    { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, medalWebp: '' },
+    { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, medalWebp: '' },
+  ];
+
+  // --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
+  let db = null;
+  let firebaseAuth = null;
+  let authReady = false;
+
+  function parseServiceAccountEnv(rawEnv) {
+    if (typeof rawEnv !== 'string' || !rawEnv.trim()) {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON ortam değişkeni boş veya tanımlı değil.');
     }
-    return byUid;
-  }
 
-  const ledgerRef = db.collection('matchResults').doc(room.roomId);
-  return db.runTransaction(async (tx) => {
-    const ledger = await tx.get(ledgerRef);
-    const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
-    if (ledger.exists && cachedEconomy) return cachedEconomy;
-
-    const indexRefs = entries.map(({ player }) =>
-      db.collection('_player_index').doc(player.uid),
-    );
-    const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
-    const refs = entries.map(({ player }, index) => {
-      const playerId = indexSnapshots[index].data()?.playerId || player.docId;
-      return db.collection('users').doc(playerId);
-    });
-    const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
-    const profiles = snapshots.map((snap, index) => {
-      if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
-        throw new Error('PLAYER_PROFILE_NOT_FOUND');
-      }
-      return snap.data();
-    });
-    const updated = [];
-    for (let i = 0; i < entries.length; i += 1) {
-      const { player, opponent, result } = entries[i];
-      const data = profiles[i];
-      const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
-      const beforeCoins = Math.max(0, Number(data.coin) || 0);
-      const oldStreak = Math.max(0, Number(data.winStreak) || 0);
-      const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
-      const coinOutcome = economy.coinsForResult(result, beforeCoins);
-      const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
-      const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
-      const newRank = calculateBracketRank(currentCoins, leagueCfg);
-      const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
-      const stats = intelligence.recordMatch(data, {
-        result,
-        durationSeconds,
-        opponentUid: opponent.uid,
-        opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
-        abandoned: isAbandoned,
-      });
-      stats.winStreak = nextStreak;
-      const payload = {
-        ...stats,
-        coin: currentCoins,
-        leagueTier: data.leagueTier || 'BRONZE',
-        lastMatchAt: ServerTimestamp(),
-        lastMatchResult: result,
-      };
-      if (isAbandoned) {
-        payload.adCooldownUntil = TimestampFromMillis(
-          Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
-        );
-      }
-      tx.set(refs[i], payload, { merge: true });
-      const adDecision = intelligence.canShowInterstitial({
-        ...data,
-        consecutiveLosses: stats.consecutiveLosses,
-        adCooldownUntil: isAbandoned
-          ? Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000
-          : data.adCooldownUntil,
-      }, { matchFinished: true, config: AD_POLICY_CONFIG });
-      updated.push({
-        uid: player.uid,
-        economy: {
-          settlementConfirmed: true,
-          username: player.name,
-          leagueTier: payload.leagueTier,
-          leagueName: leagueCfg.name,
-          leagueTargetCoins: leagueCfg.targetCoins,
-          preMatchCoins: beforeCoins,
-          currentCoins,
-          netGoldDelta,
-          goldEarned,
-          goldLost,
-          completedThreeStreak: false,
-          winStreak: nextStreak,
-          playerSkillRating: stats.playerSkillRating,
-          interstitialEligible: adDecision.allowed,
-          oldRank,
-          newRank,
-          rankDelta: oldRank - newRank,
-        },
-      });
-    }
-    for (const item of updated) byUid[item.uid] = item.economy;
-    tx.set(ledgerRef, {
-      roomId: room.roomId,
-      reason,
-      startedAt: TimestampFromMillis(room.startedAt),
-      durationSeconds,
-      settledAt: ServerTimestamp(),
-      economyByUid: byUid,
-    });
-    return byUid;
-  });
-}
-
-async function unchangedMatchEconomy(room) {
-  const result = {};
-  for (const player of Object.values(room.players)) {
-    let currentCoins = Number(player.startingCoins) || 0;
-    if (db && player.uid) {
-      try {
-        const profile = await loadPlayerProfile(player.uid);
-        currentCoins = Number(profile.coin) || 0;
-      } catch (error) {
-        console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
-      }
-    } else if (!db && player.uid) {
-      currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
-    }
-    result[player.uid] = {
-      settlementConfirmed: true,
-      currentCoins,
-      netGoldDelta: 0,
-      goldEarned: 0,
-      goldLost: 0,
-      winStreak: Number(player.careerWinStreak) || 0,
-      completedThreeStreak: false,
-      leagueTier: player.leagueTier || 'BRONZE',
-      playerSkillRating: Number(player.playerSkillRating) || 1000,
-      voided: true,
-    };
-  }
-  return result;
-}
-
-const server = http.createServer((req, res) => {
-  if (req.url === '/' || req.url === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
-    return;
-  }
-  res.writeHead(404);
-  res.end();
-});
-
-const wss = new WebSocket.Server({ server, maxPayload: 16 * 1024 });
-
-let matchmakingQueue = [];
-const rooms = new Map();
-
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
-});
-
-function shuffleArray(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-function createFullDeck() {
-  const deck = [];
-  for (let copy = 0; copy < 2; copy++) {
-    for (const color of CARD_COLORS) {
-      for (let value = 0; value <= 9; value++) {
-        deck.push({ type: 'NUMBER', value, color });
-      }
-    }
-  }
-  for (const color of CARD_COLORS) {
-    deck.push({ type: 'PLUS_ONE', value: 1, color });
-    deck.push({ type: 'PLUS_TWO', value: 2, color });
-  }
-  return shuffleArray(deck);
-}
-
-function isSpecialCard(card) {
-  return card && (card.type === 'PLUS_ONE' || card.type === 'PLUS_TWO');
-}
-
-function ensureDeckHasCards(room) {
-  if (room.deck.length > 0) return;
-
-  if (room.discardPile.length > 1) {
-    const topCard = room.discardPile.pop();
-    room.deck = shuffleArray([...room.discardPile]);
-    room.discardPile = [topCard];
-    console.log(`[♻️] Oda ${room.roomId}: Iskarta karıştırıldı, yeni deste: ${room.deck.length} kart`);
-  } else {
-    room.deck = createFullDeck();
-    console.log(`[♻️] Oda ${room.roomId}: Yeni deste açıldı`);
-  }
-}
-
-function drawRandomCard(room) {
-  ensureDeckHasCards(room);
-  return room.deck.pop();
-}
-
-function createInitialSlots(deck) {
-  const slots = [];
-  for (let i = 1; i <= SLOT_COUNT; i++) {
-    const idx = deck.findIndex((c) => c.type === 'NUMBER');
-    let card;
-    if (idx !== -1) {
-      [card] = deck.splice(idx, 1);
-    } else {
-      card = { type: 'NUMBER', value: Math.floor(Math.random() * 10), color: 'RED' };
-    }
-    slots.push({
-      slotIndex: i,
-      card,
-      revealed: false,
-    });
-  }
-  return slots;
-}
-
-function safeSend(ws, payload) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
-  }
-}
-
-function cleanName(raw) {
-  const name = typeof raw === 'string' ? raw.trim() : '';
-  if (!name) return 'Oyuncu';
-  return name.slice(0, MAX_NAME_LENGTH);
-}
-
-function canPlaceCard(playerState, card) {
-  if (!card || card.type !== 'NUMBER') return false;
-  const val = card.value;
-  if (val < 1 || val > SLOT_COUNT) return false;
-  const targetSlot = playerState.slots[val - 1];
-  return Boolean(targetSlot && !targetSlot.revealed);
-}
-
-function scheduleTurnTimer(room, extraDelayMs = 0) {
-  if (!room || room.isFinished) return;
-  if (room.turnTimer) {
-    clearTimeout(room.turnTimer);
-    room.turnTimer = null;
-  }
-
-  const duration = TURN_DURATION_MS + extraDelayMs;
-  room.turnDurationMs = TURN_DURATION_MS;
-  room.turnEndsAt = Date.now() + duration;
-
-  room.turnTimer = setTimeout(() => {
-    handleTurnTimeout(room.roomId);
-  }, duration);
-}
-
-function handleTurnTimeout(roomId) {
-  const room = rooms.get(roomId);
-  if (!room || room.isFinished) return;
-
-  const activeId = room.turnPlayerId;
-  const player = room.players[activeId];
-  const opponentId = Object.keys(room.players).find((id) => id !== activeId);
-  const opponent = room.players[opponentId];
-  if (!player || !opponent) return;
-
-  let discardedCard = null;
-  if (player.heldCard) {
-    discardedCard = player.heldCard;
-    if (discardedCard.type === 'NUMBER') {
-      room.discardPile.push(discardedCard);
-    } else {
-      room.deck.push(discardedCard);
-      shuffleArray(room.deck);
-    }
-    player.heldCard = null;
-  }
-
-  player.pendingFlipCount = 0;
-  player.specialFromHeld = false;
-  player.placedThisTurn = false;
-  player.consecutiveHits = 0;
-  room.turnPlayerId = opponentId;
-
-  console.log(`[⏰ SÜRE DOLDU] ${player.name} 15 sn içinde oynamadı -> Sıra ${opponent.name}'e geçti.`);
-
-  scheduleTurnTimer(room, 0);
-  broadcastRoomState(room, {
-    kind: discardedCard && discardedCard.type === 'NUMBER'
-      ? 'CARD_DISCARDED'
-      : 'TURN_TIMEOUT',
-    actorId: activeId,
-    card: discardedCard,
-    nextTurnPlayerId: opponentId,
-  });
-}
-
-function broadcastRoomState(room, eventMeta = null) {
-  if (!room || room.isFinished) return;
-
-  const now = Date.now();
-  const remainingMs = Math.max(0, room.endsAt - now);
-  const turnRemainingMs = Math.max(0, (room.turnEndsAt || now) - now);
-  const playerIds = Object.keys(room.players);
-
-  playerIds.forEach((pid) => {
-    const me = room.players[pid];
-    const oppId = playerIds.find((id) => id !== pid);
-    const opp = room.players[oppId];
-
-    const sanitizeSlots = (slots) =>
-      slots.map((s) => ({
-        slotIndex: s.slotIndex,
-        revealed: s.revealed,
-        card: s.revealed ? s.card : null,
-      }));
-
-    safeSend(me.ws, {
-      type: 'GAME_STATE_UPDATE',
-      roomId: room.roomId,
-      isYourTurn: room.turnPlayerId === pid,
-      remainingMs,
-      turnRemainingMs,
-      turnDurationMs: room.turnDurationMs || TURN_DURATION_MS,
-      deckCount: room.deck.length,
-      serverTime: now,
-      topDiscard: room.discardPile.length > 0
-        ? room.discardPile[room.discardPile.length - 1]
-        : null,
-      you: {
-        id: pid,
-        name: me.name,
-        avatar: me.avatar || null,
-        heldCard: me.heldCard,
-        savedSpecialCards: me.savedSpecialCards || [],
-        pendingFlipCount: me.pendingFlipCount || 0,
-        mustDiscard: me.heldCard && me.heldCard.type === 'NUMBER'
-          ? !canPlaceCard(me, me.heldCard)
-          : false,
-        openCount: me.slots.filter((s) => s.revealed).length,
-        slots: sanitizeSlots(me.slots),
-      },
-      opponent: {
-        id: oppId,
-        name: opp.name,
-        avatar: opp.avatar || null,
-        heldCard: opp.heldCard,
-        savedSpecialCards: opp.savedSpecialCards || [],
-        pendingFlipCount: opp.pendingFlipCount || 0,
-        openCount: opp.slots.filter((s) => s.revealed).length,
-        slots: sanitizeSlots(opp.slots),
-      },
-      event: eventMeta,
-    });
-  });
-}
-
-async function finishMatch(room, winnerId, reason) {
-  if (!room || room.isFinished) return;
-  room.isFinished = true;
-
-  if (room.timer) {
-    clearTimeout(room.timer);
-    room.timer = null;
-  }
-  if (room.turnTimer) {
-    clearTimeout(room.turnTimer);
-    room.turnTimer = null;
-  }
-
-  const playerIds = Object.keys(room.players);
-  let economyByUid = {};
-  let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
-  if (reason === 'OPPONENT_LEFT') {
-    economyByUid = await unchangedMatchEconomy(room);
-  } else {
+    let parsed;
     try {
-      economyByUid = await settleMatch(room, effectiveWinnerId, reason);
-    } catch (err) {
-      console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
-      try {
-        const saved = db
-          ? await db.collection('matchResults').doc(room.roomId).get()
-          : null;
-        if (saved?.exists && saved.data()?.economyByUid) {
-          economyByUid = saved.data().economyByUid;
+      parsed = JSON.parse(rawEnv.trim());
+    } catch (_) {
+      // Render env içinde satır sonları gerçek newline olarak girilmişse kaçışlayıp tekrar dene
+      const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
+      parsed = JSON.parse(sanitized);
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON geçerli bir JSON nesnesi değil.');
+    }
+
+    if (typeof parsed.private_key === 'string' && parsed.private_key.length > 0) {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    } else {
+      throw new Error('Service account içinde private_key alanı eksik veya geçersiz.');
+    }
+
+    if (typeof parsed.client_email !== 'string' || !parsed.client_email.trim()) {
+      throw new Error('Service account içinde client_email alanı eksik.');
+    }
+
+    if (typeof parsed.project_id !== 'string' || !parsed.project_id.trim()) {
+      throw new Error('Service account içinde project_id alanı eksik.');
+    }
+
+    return parsed;
+  }
+
+  try {
+    const existingApps = typeof getApps === 'function'
+      ? getApps()
+      : (Array.isArray(admin?.apps) ? admin.apps : []);
+
+    if (existingApps.length === 0) {
+      if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+        const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+        if (typeof initializeApp === 'function' && typeof cert === 'function') {
+          initializeApp({ credential: cert(serviceAccount) });
         } else {
+          admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+        }
+      } else if (typeof initializeApp === 'function') {
+        initializeApp();
+      } else {
+        admin.initializeApp();
+      }
+    }
+
+    firebaseAuth = typeof getAuth === 'function'
+      ? getAuth()
+      : (typeof admin?.auth === 'function' ? admin.auth() : null);
+    authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
+
+    db = typeof getFirestore === 'function'
+      ? getFirestore()
+      : (typeof admin?.firestore === 'function' ? admin.firestore() : null);
+
+    console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
+  } catch (err) {
+    console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
+    authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
+  }
+
+  const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin.firestore.FieldValue.serverTimestamp());
+  const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admin.firestore.Timestamp.fromMillis(ms));
+
+  const memoryUserStore = new Map();
+
+  function getLeagueIndex(leagueId) {
+    const idx = LEAGUES.findIndex((l) => l.id === leagueId);
+    return idx === -1 ? 0 : idx;
+  }
+
+  function getLeagueConfig(leagueId) {
+    return LEAGUES[getLeagueIndex(leagueId)];
+  }
+
+  // Pazartesi 00:00 UTC bazlı haftalık anahtar (örn: "2026-W48")
+  function getCurrentWeekKey(nowMs = Date.now()) {
+    const d = new Date(nowMs);
+    const dayNum = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+    return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+  }
+
+  // Oyuncunun altın miktarına göre 50 kişilik lig havuzundaki tahmini sırasını (1..50) hesaplar
+  function calculateBracketRank(coins, leagueConfig) {
+    const target = leagueConfig.targetCoins;
+    const ratio = Math.max(0, Math.min(1.25, coins / target));
+    const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
+    return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
+  }
+
+  async function loadPlayerProfile(uid) {
+    if (typeof uid !== 'string' || !uid) throw new Error('AUTH_REQUIRED');
+    const currentWeek = getCurrentWeekKey();
+
+    if (!db) {
+      const existing = memoryUserStore.get(uid) || {
+        ...intelligence.PLAYER_DEFAULTS,
+        username: 'Player',
+        coin: 1000,
+        diamond: 1,
+        uid,
+        winStreak: 0,
+        totalWins: 0,
+        totalMatches: 0,
+        totalLosses: 0,
+        leagueTier: 'BRONZE',
+        leagueWeekKey: currentWeek,
+        playerSkillRating: 1000,
+      };
+      memoryUserStore.set(uid, existing);
+      return existing;
+    }
+
+    const indexRef = db.collection('_player_index').doc(uid);
+    const indexSnap = await indexRef.get();
+    const indexedId = indexSnap.data()?.playerId;
+    let playerDoc = null;
+    if (typeof indexedId === 'string' && indexedId) {
+      const indexed = await db.collection('users').doc(indexedId).get();
+      if (indexed.exists && indexed.data()?.uid === uid) playerDoc = indexed;
+    }
+    if (!playerDoc) {
+      const query = await db.collection('users').where('uid', '==', uid).limit(5).get();
+      if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+      playerDoc = query.docs.find((doc) => doc.id === indexedId) || query.docs[0];
+      await indexRef.set({ playerId: playerDoc.id }, { merge: true });
+    }
+    const userRef = playerDoc.ref;
+    const snap = playerDoc;
+
+    const raw = snap.data() || {};
+    const missing = intelligence.missingProfileFields(raw);
+    if (Object.keys(missing).length) {
+      await db.runTransaction(async (tx) => {
+        const latest = await tx.get(userRef);
+        const latestData = latest.data() || {};
+        const stillMissing = intelligence.missingProfileFields(latestData);
+        if (Object.keys(stillMissing).length) {
+          tx.set(userRef, stillMissing, { merge: true });
+        }
+      });
+    }
+    const profile = {
+      uid,
+      docId: playerDoc.id,
+      username: raw.username || 'Player',
+      avatar: typeof raw.avatar === 'string' && raw.avatar.trim()
+        ? raw.avatar.trim()
+        : null,
+      coin: typeof raw.coin === 'number' ? raw.coin : 1000,
+      diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
+      winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
+      totalWins: typeof raw.totalWins === 'number' ? raw.totalWins : 0,
+      totalMatches: typeof raw.totalMatches === 'number' ? raw.totalMatches : 0,
+      totalLosses: typeof raw.totalLosses === 'number' ? raw.totalLosses : 0,
+      totalGamesStarted: typeof raw.totalGamesStarted === 'number' ? raw.totalGamesStarted : 0,
+      totalGamesCompleted: typeof raw.totalGamesCompleted === 'number' ? raw.totalGamesCompleted : 0,
+      playerSkillRating: typeof raw.playerSkillRating === 'number' ? raw.playerSkillRating : 1000,
+      consecutiveWins: typeof raw.consecutiveWins === 'number' ? raw.consecutiveWins : 0,
+      consecutiveLosses: typeof raw.consecutiveLosses === 'number' ? raw.consecutiveLosses : 0,
+      recentResults: Array.isArray(raw.recentResults) ? raw.recentResults.slice(-20) : [],
+      averageMatchDuration: typeof raw.averageMatchDuration === 'number' ? raw.averageMatchDuration : 0,
+      totalMatchDuration: typeof raw.totalMatchDuration === 'number' ? raw.totalMatchDuration : 0,
+      gamesAbandoned: typeof raw.gamesAbandoned === 'number' ? raw.gamesAbandoned : 0,
+      leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
+      leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
+    };
+
+    const updates = {};
+
+    if (profile.leagueWeekKey !== currentWeek) {
+      const currentIdx = getLeagueIndex(profile.leagueTier);
+      const currentCfg = LEAGUES[currentIdx];
+
+      if (profile.coin >= currentCfg.targetCoins && currentIdx < LEAGUES.length - 1) {
+        profile.leagueTier = LEAGUES[currentIdx + 1].id;
+        console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
+      }
+      profile.leagueWeekKey = currentWeek;
+      updates.leagueTier = profile.leagueTier;
+      updates.leagueWeekKey = currentWeek;
+    }
+
+    if (Object.keys(updates).length > 0) {
+      await userRef.set(updates, { merge: true });
+    }
+
+    profile.leagueIndex = getLeagueIndex(profile.leagueTier);
+    return profile;
+  }
+
+  async function settleMatch(room, winnerId, reason) {
+    const playerIds = Object.keys(room.players);
+    const entries = playerIds.map((id) => {
+      const player = room.players[id];
+      const opponentId = playerIds.find((otherId) => otherId !== id);
+      const result = winnerId ? (winnerId === id ? 'WIN' : 'LOSS') : 'DRAW';
+      return { id, player, opponent: room.players[opponentId], result };
+    });
+    if (winnerId && !room.players[winnerId]) throw new Error('INVALID_WINNER');
+    const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
+    const byUid = {};
+
+    if (!db) {
+      for (const entry of entries) {
+        const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
+        const beforeCoins = Number(profile.coin) || 0;
+        const isAbandoned = reason === 'OPPONENT_LEFT' && entry.result === 'LOSS';
+        const stats = intelligence.recordMatch(profile, {
+          result: entry.result,
+          durationSeconds,
+          opponentUid: entry.opponent.uid,
+          opponentRating: entry.opponent.playerSkillRating,
+          abandoned: isAbandoned,
+        });
+        const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
+        const { currentCoins } = coinOutcome;
+        Object.assign(profile, stats, { coin: currentCoins });
+        memoryUserStore.set(entry.player.uid, profile);
+        byUid[entry.player.uid] = {
+          currentCoins,
+          ...coinOutcome,
+          completedThreeStreak: false,
+          ...stats,
+        };
+      }
+      return byUid;
+    }
+
+    const ledgerRef = db.collection('matchResults').doc(room.roomId);
+    return db.runTransaction(async (tx) => {
+      const ledger = await tx.get(ledgerRef);
+      const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
+      if (ledger.exists && cachedEconomy) return cachedEconomy;
+
+      const indexRefs = entries.map(({ player }) =>
+        db.collection('_player_index').doc(player.uid),
+      );
+      const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
+      const refs = entries.map(({ player }, index) => {
+        const playerId = indexSnapshots[index].data()?.playerId || player.docId;
+        return db.collection('users').doc(playerId);
+      });
+      const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
+      const profiles = snapshots.map((snap, index) => {
+        if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
+          throw new Error('PLAYER_PROFILE_NOT_FOUND');
+        }
+        return snap.data();
+      });
+      const updated = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const { player, opponent, result } = entries[i];
+        const data = profiles[i];
+        const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
+        const beforeCoins = Math.max(0, Number(data.coin) || 0);
+        const oldStreak = Math.max(0, Number(data.winStreak) || 0);
+        const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
+        const coinOutcome = economy.coinsForResult(result, beforeCoins);
+        const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
+        const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
+        const newRank = calculateBracketRank(currentCoins, leagueCfg);
+        const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
+        const stats = intelligence.recordMatch(data, {
+          result,
+          durationSeconds,
+          opponentUid: opponent.uid,
+          opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
+          abandoned: isAbandoned,
+        });
+        stats.winStreak = nextStreak;
+        const payload = {
+          ...stats,
+          coin: currentCoins,
+          leagueTier: data.leagueTier || 'BRONZE',
+          lastMatchAt: ServerTimestamp(),
+          lastMatchResult: result,
+        };
+        if (isAbandoned) {
+          payload.adCooldownUntil = TimestampFromMillis(
+            Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
+          );
+        }
+        tx.set(refs[i], payload, { merge: true });
+        const adDecision = intelligence.canShowInterstitial({
+          ...data,
+          consecutiveLosses: stats.consecutiveLosses,
+          adCooldownUntil: isAbandoned
+            ? Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000
+            : data.adCooldownUntil,
+        }, { matchFinished: true, config: AD_POLICY_CONFIG });
+        updated.push({
+          uid: player.uid,
+          economy: {
+            settlementConfirmed: true,
+            username: player.name,
+            leagueTier: payload.leagueTier,
+            leagueName: leagueCfg.name,
+            leagueTargetCoins: leagueCfg.targetCoins,
+            preMatchCoins: beforeCoins,
+            currentCoins,
+            netGoldDelta,
+            goldEarned,
+            goldLost,
+            completedThreeStreak: false,
+            winStreak: nextStreak,
+            playerSkillRating: stats.playerSkillRating,
+            interstitialEligible: adDecision.allowed,
+            oldRank,
+            newRank,
+            rankDelta: oldRank - newRank,
+          },
+        });
+      }
+      for (const item of updated) byUid[item.uid] = item.economy;
+      tx.set(ledgerRef, {
+        roomId: room.roomId,
+        reason,
+        startedAt: TimestampFromMillis(room.startedAt),
+        durationSeconds,
+        settledAt: ServerTimestamp(),
+        economyByUid: byUid,
+      });
+      return byUid;
+    });
+  }
+
+  async function unchangedMatchEconomy(room) {
+    const result = {};
+    for (const player of Object.values(room.players)) {
+      let currentCoins = Number(player.startingCoins) || 0;
+      if (db && player.uid) {
+        try {
+          const profile = await loadPlayerProfile(player.uid);
+          currentCoins = Number(profile.coin) || 0;
+        } catch (error) {
+          console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
+        }
+      } else if (!db && player.uid) {
+        currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
+      }
+      result[player.uid] = {
+        settlementConfirmed: true,
+        currentCoins,
+        netGoldDelta: 0,
+        goldEarned: 0,
+        goldLost: 0,
+        winStreak: Number(player.careerWinStreak) || 0,
+        completedThreeStreak: false,
+        leagueTier: player.leagueTier || 'BRONZE',
+        playerSkillRating: Number(player.playerSkillRating) || 1000,
+        voided: true,
+      };
+    }
+    return result;
+  }
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const wss = new WebSocket.Server({ server, maxPayload: 16 * 1024 });
+
+  let matchmakingQueue = [];
+  const rooms = new Map();
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
+  });
+
+  function shuffleArray(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  function createFullDeck() {
+    const deck = [];
+    for (let copy = 0; copy < 2; copy++) {
+      for (const color of CARD_COLORS) {
+        for (let value = 0; value <= 9; value++) {
+          deck.push({ type: 'NUMBER', value, color });
+        }
+      }
+    }
+    for (const color of CARD_COLORS) {
+      deck.push({ type: 'PLUS_ONE', value: 1, color });
+      deck.push({ type: 'PLUS_TWO', value: 2, color });
+    }
+    return shuffleArray(deck);
+  }
+
+  function isSpecialCard(card) {
+    return card && (card.type === 'PLUS_ONE' || card.type === 'PLUS_TWO');
+  }
+
+  function ensureDeckHasCards(room) {
+    if (room.deck.length > 0) return;
+
+    if (room.discardPile.length > 1) {
+      const topCard = room.discardPile.pop();
+      room.deck = shuffleArray([...room.discardPile]);
+      room.discardPile = [topCard];
+      console.log(`[♻️] Oda ${room.roomId}: Iskarta karıştırıldı, yeni deste: ${room.deck.length} kart`);
+    } else {
+      room.deck = createFullDeck();
+      console.log(`[♻️] Oda ${room.roomId}: Yeni deste açıldı`);
+    }
+  }
+
+  function drawRandomCard(room) {
+    ensureDeckHasCards(room);
+    return room.deck.pop();
+  }
+
+  function createInitialSlots(deck) {
+    const slots = [];
+    for (let i = 1; i <= SLOT_COUNT; i++) {
+      const idx = deck.findIndex((c) => c.type === 'NUMBER');
+      let card;
+      if (idx !== -1) {
+        [card] = deck.splice(idx, 1);
+      } else {
+        card = { type: 'NUMBER', value: Math.floor(Math.random() * 10), color: 'RED' };
+      }
+      slots.push({
+        slotIndex: i,
+        card,
+        revealed: false,
+      });
+    }
+    return slots;
+  }
+
+  function safeSend(ws, payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
+  function cleanName(raw) {
+    const name = typeof raw === 'string' ? raw.trim() : '';
+    if (!name) return 'Oyuncu';
+    return name.slice(0, MAX_NAME_LENGTH);
+  }
+
+  function canPlaceCard(playerState, card) {
+    if (!card || card.type !== 'NUMBER') return false;
+    const val = card.value;
+    if (val < 1 || val > SLOT_COUNT) return false;
+    const targetSlot = playerState.slots[val - 1];
+    return Boolean(targetSlot && !targetSlot.revealed);
+  }
+
+  function scheduleTurnTimer(room, extraDelayMs = 0) {
+    if (!room || room.isFinished) return;
+    if (room.turnTimer) {
+      clearTimeout(room.turnTimer);
+      room.turnTimer = null;
+    }
+
+    const duration = TURN_DURATION_MS + extraDelayMs;
+    room.turnDurationMs = TURN_DURATION_MS;
+    room.turnEndsAt = Date.now() + duration;
+
+    room.turnTimer = setTimeout(() => {
+      handleTurnTimeout(room.roomId);
+    }, duration);
+  }
+
+  function handleTurnTimeout(roomId) {
+    const room = rooms.get(roomId);
+    if (!room || room.isFinished) return;
+
+    const activeId = room.turnPlayerId;
+    const player = room.players[activeId];
+    const opponentId = Object.keys(room.players).find((id) => id !== activeId);
+    const opponent = room.players[opponentId];
+    if (!player || !opponent) return;
+
+    let discardedCard = null;
+    if (player.heldCard) {
+      discardedCard = player.heldCard;
+      if (discardedCard.type === 'NUMBER') {
+        room.discardPile.push(discardedCard);
+      } else {
+        room.deck.push(discardedCard);
+        shuffleArray(room.deck);
+      }
+      player.heldCard = null;
+    }
+
+    player.pendingFlipCount = 0;
+    player.specialFromHeld = false;
+    player.placedThisTurn = false;
+    player.consecutiveHits = 0;
+    room.turnPlayerId = opponentId;
+
+    console.log(`[⏰ SÜRE DOLDU] ${player.name} 15 sn içinde oynamadı -> Sıra ${opponent.name}'e geçti.`);
+
+    scheduleTurnTimer(room, 0);
+    broadcastRoomState(room, {
+      kind: discardedCard && discardedCard.type === 'NUMBER'
+        ? 'CARD_DISCARDED'
+        : 'TURN_TIMEOUT',
+      actorId: activeId,
+      card: discardedCard,
+      nextTurnPlayerId: opponentId,
+    });
+  }
+
+  function broadcastRoomState(room, eventMeta = null) {
+    if (!room || room.isFinished) return;
+
+    const now = Date.now();
+    const remainingMs = Math.max(0, room.endsAt - now);
+    const turnRemainingMs = Math.max(0, (room.turnEndsAt || now) - now);
+    const playerIds = Object.keys(room.players);
+
+    playerIds.forEach((pid) => {
+      const me = room.players[pid];
+      const oppId = playerIds.find((id) => id !== pid);
+      const opp = room.players[oppId];
+
+      const sanitizeSlots = (slots) =>
+        slots.map((s) => ({
+          slotIndex: s.slotIndex,
+          revealed: s.revealed,
+          card: s.revealed ? s.card : null,
+        }));
+
+      safeSend(me.ws, {
+        type: 'GAME_STATE_UPDATE',
+        roomId: room.roomId,
+        isYourTurn: room.turnPlayerId === pid,
+        remainingMs,
+        turnRemainingMs,
+        turnDurationMs: room.turnDurationMs || TURN_DURATION_MS,
+        deckCount: room.deck.length,
+        serverTime: now,
+        topDiscard: room.discardPile.length > 0
+          ? room.discardPile[room.discardPile.length - 1]
+          : null,
+        you: {
+          id: pid,
+          name: me.name,
+          avatar: me.avatar || null,
+          heldCard: me.heldCard,
+          savedSpecialCards: me.savedSpecialCards || [],
+          pendingFlipCount: me.pendingFlipCount || 0,
+          mustDiscard: me.heldCard && me.heldCard.type === 'NUMBER'
+            ? !canPlaceCard(me, me.heldCard)
+            : false,
+          openCount: me.slots.filter((s) => s.revealed).length,
+          slots: sanitizeSlots(me.slots),
+        },
+        opponent: {
+          id: oppId,
+          name: opp.name,
+          avatar: opp.avatar || null,
+          heldCard: opp.heldCard,
+          savedSpecialCards: opp.savedSpecialCards || [],
+          pendingFlipCount: opp.pendingFlipCount || 0,
+          openCount: opp.slots.filter((s) => s.revealed).length,
+          slots: sanitizeSlots(opp.slots),
+        },
+        event: eventMeta,
+      });
+    });
+  }
+
+  async function handleSendEmoji(ws, data) {
+    const room = rooms.get(ws.roomId);
+    const player = room?.players[ws.id];
+    if (!ws.uid || !room || room.isFinished || !player || player.uid !== ws.uid) {
+      safeSend(ws, {
+        type: 'EMOJI_SEND_FAILED',
+        code: 'MATCH_NOT_AVAILABLE',
+      });
+      return;
+    }
+
+    if (typeof data.emoji !== 'string' || !GAME_EMOJIS.has(data.emoji)) {
+      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'INVALID_EMOJI' });
+      return;
+    }
+
+    if (player.emojiSendInFlight) {
+      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'SEND_IN_PROGRESS' });
+      return;
+    }
+    if (!db) {
+      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'ECONOMY_UNAVAILABLE' });
+      return;
+    }
+
+    player.emojiSendInFlight = true;
+    try {
+      const remainingCoins = await db.runTransaction(async (tx) => {
+        const indexRef = db.collection('_player_index').doc(ws.uid);
+        const indexSnap = await tx.get(indexRef);
+        const playerDocId = indexSnap.data()?.playerId || player.docId;
+        if (typeof playerDocId !== 'string' || !playerDocId) {
+          throw new Error('PLAYER_PROFILE_NOT_FOUND');
+        }
+
+        const playerRef = db.collection('users').doc(playerDocId);
+        const playerSnap = await tx.get(playerRef);
+        const profile = playerSnap.data();
+        if (!playerSnap.exists || profile?.uid !== ws.uid) {
+          throw new Error('PLAYER_PROFILE_NOT_FOUND');
+        }
+
+        const nextCoins = economy.coinsAfterEmoji(profile.coin);
+        tx.update(playerRef, { coin: nextCoins });
+        return nextCoins;
+      });
+
+      safeSend(ws, { type: 'EMOJI_SENT', remainingCoins });
+      broadcastRoomState(room, {
+        kind: 'PLAYER_EMOJI',
+        actorId: ws.id,
+        emoji: data.emoji,
+      });
+    } catch (error) {
+      const code = error.message === 'INSUFFICIENT_COINS'
+        ? 'INSUFFICIENT_COINS'
+        : error.message === 'PLAYER_PROFILE_NOT_FOUND'
+          ? 'PLAYER_PROFILE_NOT_FOUND'
+          : 'EMOJI_SEND_FAILED';
+      console.warn(`[EMOJI] Gönderilemedi (${code}): ${error.message}`);
+      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code });
+    } finally {
+      player.emojiSendInFlight = false;
+    }
+  }
+
+  async function finishMatch(room, winnerId, reason) {
+    if (!room || room.isFinished) return;
+    room.isFinished = true;
+
+    if (room.timer) {
+      clearTimeout(room.timer);
+      room.timer = null;
+    }
+    if (room.turnTimer) {
+      clearTimeout(room.turnTimer);
+      room.turnTimer = null;
+    }
+
+    const playerIds = Object.keys(room.players);
+    let economyByUid = {};
+    let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
+    if (reason === 'OPPONENT_LEFT') {
+      economyByUid = await unchangedMatchEconomy(room);
+    } else {
+      try {
+        economyByUid = await settleMatch(room, effectiveWinnerId, reason);
+      } catch (err) {
+        console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
+        try {
+          const saved = db
+            ? await db.collection('matchResults').doc(room.roomId).get()
+            : null;
+          if (saved?.exists && saved.data()?.economyByUid) {
+            economyByUid = saved.data().economyByUid;
+          } else {
+            effectiveWinnerId = null;
+            economyByUid = await unchangedMatchEconomy(room);
+          }
+        } catch (recoveryError) {
+          console.error(`[!] Maç sonucu okunamadı (${room.roomId}):`, recoveryError.message);
           effectiveWinnerId = null;
           economyByUid = await unchangedMatchEconomy(room);
         }
-      } catch (recoveryError) {
-        console.error(`[!] Maç sonucu okunamadı (${room.roomId}):`, recoveryError.message);
-        effectiveWinnerId = null;
-        economyByUid = await unchangedMatchEconomy(room);
       }
     }
-  }
 
-  for (const pid of playerIds) {
-    const me = room.players[pid];
-    const oppId = playerIds.find((id) => id !== pid);
-    const opp = room.players[oppId];
+    for (const pid of playerIds) {
+      const me = room.players[pid];
+      const oppId = playerIds.find((id) => id !== pid);
+      const opp = room.players[oppId];
 
-    const myOpen = me.slots.filter((s) => s.revealed).length;
-    const oppOpen = opp.slots.filter((s) => s.revealed).length;
+      const myOpen = me.slots.filter((s) => s.revealed).length;
+      const oppOpen = opp.slots.filter((s) => s.revealed).length;
 
-    let result = 'DRAW';
-    if (effectiveWinnerId) {
-      result = effectiveWinnerId === pid ? 'WIN' : 'LOSE';
+      let result = 'DRAW';
+      if (effectiveWinnerId) {
+        result = effectiveWinnerId === pid ? 'WIN' : 'LOSE';
+      }
+
+      const economySummary = economyByUid[me.uid] || null;
+
+      safeSend(me.ws, {
+        type: 'GAME_OVER',
+        roomId: room.roomId,
+        result,
+        reason,
+        yourOpenCount: myOpen,
+        opponentOpenCount: oppOpen,
+        yourSlots: me.slots,
+        opponentSlots: opp.slots,
+        economy: economySummary,
+        leagues: LEAGUES,
+      });
+
+      if (me.ws) {
+        me.ws.roomId = null;
+      }
     }
 
-    const economySummary = economyByUid[me.uid] || null;
+    rooms.delete(room.roomId);
+    console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
+  }
 
-    safeSend(me.ws, {
-      type: 'GAME_OVER',
-      roomId: room.roomId,
-      result,
-      reason,
-      yourOpenCount: myOpen,
-      opponentOpenCount: oppOpen,
-      yourSlots: me.slots,
-      opponentSlots: opp.slots,
-      economy: economySummary,
-      leagues: LEAGUES,
+  wss.on('connection', (ws) => {
+    ws.id = randomUUID();
+    ws.roomId = null;
+    ws.isAlive = true;
+
+    console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
+
+    ws.on('pong', () => {
+      ws.isAlive = true;
     });
 
-    if (me.ws) {
-      me.ws.roomId = null;
-    }
-  }
-
-  rooms.delete(room.roomId);
-  console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
-}
-
-wss.on('connection', (ws) => {
-  ws.id = randomUUID();
-  ws.roomId = null;
-  ws.isAlive = true;
-
-  console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
-
-  ws.on('pong', () => {
-    ws.isAlive = true;
-  });
-
-  ws.on('message', (rawMessage) => {
-    let data;
-    try {
-      data = JSON.parse(rawMessage.toString());
-    } catch (e) {
-      return;
-    }
-
-    if (!data || typeof data !== 'object') return;
-
-    switch (data.type) {
-      case 'AUTHENTICATE':
-        handleSocketAuthentication(ws, data);
-        break;
-
-      case 'FIND_MATCH':
-        handleFindMatch(ws, data);
-        break;
-
-      case 'CANCEL_MATCH':
-        removeFromQueue(ws);
-        safeSend(ws, { type: 'CANCELLED' });
-        break;
-
-      case 'LEAVE_ROOM':
-        handleDisconnectInRoom(ws);
-        break;
-
-      case 'GAME_ACTION':
-        handleGameAction(ws, data);
-        break;
-
-      case 'REQUEST_STATE': {
-        const room = rooms.get(ws.roomId);
-        if (room) broadcastRoomState(room, { kind: 'SYNC' });
-        break;
+    ws.on('message', (rawMessage) => {
+      let data;
+      try {
+        data = JSON.parse(rawMessage.toString());
+      } catch (e) {
+        return;
       }
 
-      case 'GET_PLAYER_PROFILE': {
-        if (!ws.uid) {
-          safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED' });
+      if (!data || typeof data !== 'object') return;
+
+      switch (data.type) {
+        case 'AUTHENTICATE':
+          handleSocketAuthentication(ws, data);
+          break;
+
+        case 'FIND_MATCH':
+          handleFindMatch(ws, data);
+          break;
+
+        case 'CANCEL_MATCH':
+          removeFromQueue(ws);
+          safeSend(ws, { type: 'CANCELLED' });
+          break;
+
+        case 'LEAVE_ROOM':
+          handleDisconnectInRoom(ws);
+          break;
+
+        case 'GAME_ACTION':
+          handleGameAction(ws, data);
+          break;
+
+        case 'SEND_EMOJI':
+          handleSendEmoji(ws, data);
+          break;
+
+        case 'REQUEST_STATE': {
+          const room = rooms.get(ws.roomId);
+          if (room) broadcastRoomState(room, { kind: 'SYNC' });
           break;
         }
-        loadPlayerProfile(ws.uid)
-          .then((profile) => {
-            const leagueCfg = getLeagueConfig(profile.leagueTier);
-            safeSend(ws, {
-              type: 'PLAYER_PROFILE',
-              profile,
-              league: leagueCfg,
-              rank: calculateBracketRank(profile.coin, leagueCfg),
-              leagues: LEAGUES,
+
+        case 'GET_PLAYER_PROFILE': {
+          if (!ws.uid) {
+            safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED' });
+            break;
+          }
+          loadPlayerProfile(ws.uid)
+            .then((profile) => {
+              const leagueCfg = getLeagueConfig(profile.leagueTier);
+              safeSend(ws, {
+                type: 'PLAYER_PROFILE',
+                profile,
+                league: leagueCfg,
+                rank: calculateBracketRank(profile.coin, leagueCfg),
+                leagues: LEAGUES,
+              });
+            })
+            .catch((err) => {
+              safeSend(ws, { type: 'ERROR', message: err.message });
             });
-          })
-          .catch((err) => {
-            safeSend(ws, { type: 'ERROR', message: err.message });
-          });
-        break;
+          break;
+        }
       }
-    }
-  });
-
-  ws.on('close', () => {
-    console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
-    removeFromQueue(ws);
-    handleDisconnectInRoom(ws);
-  });
-
-  ws.on('error', (err) => {
-    console.error(`[!] Soket hatası (${ws.id}): ${err.message}`);
-  });
-});
-
-const heartbeat = setInterval(() => {
-  wss.clients.forEach((ws) => {
-    if (!ws.isAlive) {
-      ws.terminate();
-      return;
-    }
-    ws.isAlive = false;
-    ws.ping();
-  });
-}, HEARTBEAT_INTERVAL_MS);
-
-wss.on('close', () => clearInterval(heartbeat));
-
-async function verifyClientAuth(request) {
-  const fallbackUid = typeof request?.uid === 'string' && request.uid.trim()
-    ? request.uid.trim()
-    : null;
-
-  if (typeof request?.idToken === 'string' && request.idToken.trim()) {
-    if (!authReady || !firebaseAuth) {
-      console.warn('[AUTH UYARI] Firebase Auth hazır değil, UID fallback kullanılıyor.');
-      if (fallbackUid) return fallbackUid;
-      throw new Error('AUTH_UNAVAILABLE');
-    }
-    try {
-      const decoded = await firebaseAuth.verifyIdToken(request.idToken);
-      if (fallbackUid && fallbackUid !== decoded.uid) {
-        throw new Error('UID_MISMATCH');
-      }
-      return decoded.uid;
-    } catch (verifyErr) {
-      console.error(`[AUTH HATA] verifyIdToken reddedildi: ${verifyErr.code || ''} - ${verifyErr.message}`);
-      if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
-        console.warn(`[AUTH FALLBACK] Geçerli UID ile devam ediliyor: ${fallbackUid}`);
-        return fallbackUid;
-      }
-      throw verifyErr;
-    }
-  }
-
-  if (fallbackUid) {
-    return fallbackUid;
-  }
-
-  throw new Error('AUTH_REQUIRED');
-}
-
-async function handleSocketAuthentication(ws, request) {
-  try {
-    const uid = await verifyClientAuth(request);
-    ws.uid = uid;
-    safeSend(ws, { type: 'AUTHENTICATED', uid });
-  } catch (err) {
-    console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
-    safeSend(ws, {
-      type: 'ERROR',
-      code: 'AUTH_REQUIRED',
-      message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
     });
-  }
-}
 
-async function handleFindMatch(ws, request) {
-  if (ws.roomId) {
-    safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
-    return;
-  }
-  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
+    ws.on('close', () => {
+      console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
+      removeFromQueue(ws);
+      handleDisconnectInRoom(ws);
+    });
 
-  if (!ws.uid) {
+    ws.on('error', (err) => {
+      console.error(`[!] Soket hatası (${ws.id}): ${err.message}`);
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    wss.clients.forEach((ws) => {
+      if (!ws.isAlive) {
+        ws.terminate();
+        return;
+      }
+      ws.isAlive = false;
+      ws.ping();
+    });
+  }, HEARTBEAT_INTERVAL_MS);
+
+  wss.on('close', () => clearInterval(heartbeat));
+
+  async function verifyClientAuth(request) {
+    const fallbackUid = typeof request?.uid === 'string' && request.uid.trim()
+      ? request.uid.trim()
+      : null;
+
+    if (typeof request?.idToken === 'string' && request.idToken.trim()) {
+      if (!authReady || !firebaseAuth) {
+        console.warn('[AUTH UYARI] Firebase Auth hazır değil, UID fallback kullanılıyor.');
+        if (fallbackUid) return fallbackUid;
+        throw new Error('AUTH_UNAVAILABLE');
+      }
+      try {
+        const decoded = await firebaseAuth.verifyIdToken(request.idToken);
+        if (fallbackUid && fallbackUid !== decoded.uid) {
+          throw new Error('UID_MISMATCH');
+        }
+        return decoded.uid;
+      } catch (verifyErr) {
+        console.error(`[AUTH HATA] verifyIdToken reddedildi: ${verifyErr.code || ''} - ${verifyErr.message}`);
+        if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
+          console.warn(`[AUTH FALLBACK] Geçerli UID ile devam ediliyor: ${fallbackUid}`);
+          return fallbackUid;
+        }
+        throw verifyErr;
+      }
+    }
+
+    if (fallbackUid) {
+      return fallbackUid;
+    }
+
+    throw new Error('AUTH_REQUIRED');
+  }
+
+  async function handleSocketAuthentication(ws, request) {
     try {
-      ws.uid = await verifyClientAuth(request);
+      const uid = await verifyClientAuth(request);
+      ws.uid = uid;
+      safeSend(ws, { type: 'AUTHENTICATED', uid });
     } catch (err) {
+      console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
       safeSend(ws, {
         type: 'ERROR',
         code: 'AUTH_REQUIRED',
-        message: 'Oyuncu oturumu doğrulanamadı.',
+        message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
       });
-      return;
     }
   }
 
-  try {
-    const profile = await loadPlayerProfile(ws.uid);
-    const playerName = cleanName(request?.playerName || profile.username);
-    ws.playerName = playerName;
-    ws.avatar = profile.avatar || null;
+  async function handleFindMatch(ws, request) {
+    if (ws.roomId) {
+      safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
+      return;
+    }
+    if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
 
-    if (!economy.canEnterMatch(profile.coin)) {
+    if (!ws.uid) {
+      try {
+        ws.uid = await verifyClientAuth(request);
+      } catch (err) {
+        safeSend(ws, {
+          type: 'ERROR',
+          code: 'AUTH_REQUIRED',
+          message: 'Oyuncu oturumu doğrulanamadı.',
+        });
+        return;
+      }
+    }
+
+    try {
+      const profile = await loadPlayerProfile(ws.uid);
+      const playerName = cleanName(request?.playerName || profile.username);
+      ws.playerName = playerName;
+      ws.avatar = profile.avatar || null;
+
+      if (!economy.canEnterMatch(profile.coin)) {
+        safeSend(ws, {
+          type: 'INSUFFICIENT_COINS',
+          requiredCoins: MINIMUM_MATCH_BALANCE,
+          currentCoins: profile.coin,
+          message: 'Klasik mod için en az 100 Altın gerekiyor.',
+        });
+        console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${MINIMUM_MATCH_BALANCE})`);
+        return;
+      }
+
+      const uidAlreadyPlaying = [...rooms.values()].some((room) =>
+        Object.values(room.players).some((player) => player.uid === ws.uid),
+      );
+      const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
+      if (uidAlreadyPlaying || uidAlreadyQueued) {
+        safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
+        return;
+      }
+
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
       safeSend(ws, {
-        type: 'INSUFFICIENT_COINS',
-        requiredCoins: MINIMUM_MATCH_BALANCE,
-        currentCoins: profile.coin,
-        message: 'Klasik mod için en az 100 Altın gerekiyor.',
+        type: 'SEARCHING',
+        coin: profile.coin,
+        winStreak: profile.winStreak,
+        leagueTier: profile.leagueTier,
       });
-      console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${MINIMUM_MATCH_BALANCE})`);
+      console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
+
+      tryMatch();
+    } catch (err) {
+      console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
+      safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
+    }
+  }
+
+  function tryMatch() {
+    matchmakingQueue = matchmakingQueue.filter((p) => p.ws && p.ws.readyState === WebSocket.OPEN);
+
+    while (matchmakingQueue.length >= 2) {
+      const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
+      if (!pair) return;
+
+      const highIndex = Math.max(pair.firstIndex, pair.secondIndex);
+      const lowIndex = Math.min(pair.firstIndex, pair.secondIndex);
+
+      const player2 = matchmakingQueue.splice(highIndex, 1)[0];
+      const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
+
+      if (player1 && player2) {
+        createMatchRoom(player1, player2);
+      }
+    }
+  }
+
+  function createMatchRoom(p1, p2) {
+    const roomId = randomUUID().slice(0, 8);
+    const firstPlayer = Math.random() < 0.5 ? p1 : p2;
+    const now = Date.now();
+    const endsAt = now + MATCH_DURATION_MS + INTRO_DELAY_MS;
+    const deck = createFullDeck();
+
+    const p1Slots = createInitialSlots(deck);
+    const p2Slots = createInitialSlots(deck);
+
+    const roomState = {
+      roomId,
+      deck,
+      discardPile: [],
+      turnPlayerId: firstPlayer.ws.id,
+      startedAt: now,
+      endsAt,
+      turnEndsAt: now + INTRO_DELAY_MS + TURN_DURATION_MS,
+      turnDurationMs: TURN_DURATION_MS,
+      isFinished: false,
+      timer: null,
+      turnTimer: null,
+      players: {
+        [p1.ws.id]: {
+          ws: p1.ws,
+          name: p1.playerName,
+          avatar: p1.profile.avatar || null,
+          uid: p1.profile.uid || '',
+          docId: p1.profile.docId,
+          startingCoins: Number(p1.profile.coin) || 0,
+          playerSkillRating: p1.profile.playerSkillRating || 1000,
+          careerWinStreak: p1.profile.winStreak || 0,
+          leagueTier: p1.profile.leagueTier || 'BRONZE',
+          heldCard: null,
+          savedSpecialCards: [],
+          pendingFlipCount: 0,
+          specialFromHeld: false,
+          dryStreak: 0,
+          consecutiveHits: 0,
+          placedThisTurn: false,
+          slots: p1Slots,
+        },
+        [p2.ws.id]: {
+          ws: p2.ws,
+          name: p2.playerName,
+          avatar: p2.profile.avatar || null,
+          uid: p2.profile.uid || '',
+          docId: p2.profile.docId,
+          startingCoins: Number(p2.profile.coin) || 0,
+          playerSkillRating: p2.profile.playerSkillRating || 1000,
+          careerWinStreak: p2.profile.winStreak || 0,
+          leagueTier: p2.profile.leagueTier || 'BRONZE',
+          heldCard: null,
+          savedSpecialCards: [],
+          pendingFlipCount: 0,
+          specialFromHeld: false,
+          dryStreak: 0,
+          consecutiveHits: 0,
+          placedThisTurn: false,
+          slots: p2Slots,
+        },
+      },
+    };
+
+    roomState.timer = setTimeout(() => {
+      handleMatchTimeout(roomId);
+    }, MATCH_DURATION_MS + INTRO_DELAY_MS);
+
+    scheduleTurnTimer(roomState, INTRO_DELAY_MS);
+
+    p1.ws.roomId = roomId;
+    p2.ws.roomId = roomId;
+    rooms.set(roomId, roomState);
+
+    console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
+
+    sendMatchFound(p1.ws, p2.ws, roomState);
+    sendMatchFound(p2.ws, p1.ws, roomState);
+  }
+
+  function sendMatchFound(targetWs, opponentWs, roomState) {
+    const me = roomState.players[targetWs.id];
+    const opp = roomState.players[opponentWs.id];
+    const now = Date.now();
+
+    safeSend(targetWs, {
+      type: 'MATCH_FOUND',
+      roomId: roomState.roomId,
+      yourId: targetWs.id,
+      yourAvatar: me.avatar || null,
+      opponentName: opponentWs.playerName,
+      opponentAvatar: opp.avatar || null,
+      isYourTurn: roomState.turnPlayerId === targetWs.id,
+      remainingMs: Math.max(0, roomState.endsAt - now),
+      turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),
+      turnDurationMs: TURN_DURATION_MS,
+      deckCount: roomState.deck.length,
+      slotCount: SLOT_COUNT,
+      coin: me.startingCoins,
+      yourWinStreak: me.careerWinStreak,
+      yourLeagueTier: me.leagueTier,
+      yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
+      opponentSlots: opp.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
+    });
+  }
+
+  function handleMatchTimeout(roomId) {
+    const room = rooms.get(roomId);
+    if (!room || room.isFinished) return;
+
+    const [p1Id, p2Id] = Object.keys(room.players);
+    const p1Open = room.players[p1Id].slots.filter((s) => s.revealed).length;
+    const p2Open = room.players[p2Id].slots.filter((s) => s.revealed).length;
+
+    let winnerId = null;
+    if (p1Open > p2Open) {
+      winnerId = p1Id;
+    } else if (p2Open > p1Open) {
+      winnerId = p2Id;
+    }
+
+    finishMatch(room, winnerId, 'TIME_UP');
+  }
+
+  function handleGameAction(ws, data) {
+    const room = rooms.get(ws.roomId);
+    if (!room || room.isFinished) return;
+
+    if (room.turnPlayerId !== ws.id) {
+      safeSend(ws, {
+        type: 'INVALID_MOVE',
+        code: 'NOT_YOUR_TURN',
+        message: 'Sıra sende değil.',
+      });
       return;
     }
 
-    const uidAlreadyPlaying = [...rooms.values()].some((room) =>
-      Object.values(room.players).some((player) => player.uid === ws.uid),
-    );
-    const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
-    if (uidAlreadyPlaying || uidAlreadyQueued) {
-      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
+    const player = room.players[ws.id];
+    const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
+    const opponent = room.players[opponentId];
+    if (!player || !opponent) return;
+
+    if (player.pendingFlipCount > 0 && data.action !== 'FLIP_OPPONENT_SLOT') {
+      safeSend(ws, {
+        type: 'INVALID_MOVE',
+        code: 'MUST_SELECT_OPPONENT_CARD',
+        message: `Önce rakibin ${player.pendingFlipCount} açık kartını seçmelisin!`,
+      });
       return;
     }
 
-    if (ws.readyState !== WebSocket.OPEN) return;
-
-    matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
-    safeSend(ws, {
-      type: 'SEARCHING',
-      coin: profile.coin,
-      winStreak: profile.winStreak,
-      leagueTier: profile.leagueTier,
-    });
-    console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
-
-    tryMatch();
-  } catch (err) {
-    console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
-    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
-  }
-}
-
-function tryMatch() {
-  matchmakingQueue = matchmakingQueue.filter((p) => p.ws && p.ws.readyState === WebSocket.OPEN);
-
-  while (matchmakingQueue.length >= 2) {
-    const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
-    if (!pair) return;
-
-    const highIndex = Math.max(pair.firstIndex, pair.secondIndex);
-    const lowIndex = Math.min(pair.firstIndex, pair.secondIndex);
-
-    const player2 = matchmakingQueue.splice(highIndex, 1)[0];
-    const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
-
-    if (player1 && player2) {
-      createMatchRoom(player1, player2);
-    }
-  }
-}
-
-function createMatchRoom(p1, p2) {
-  const roomId = randomUUID().slice(0, 8);
-  const firstPlayer = Math.random() < 0.5 ? p1 : p2;
-  const now = Date.now();
-  const endsAt = now + MATCH_DURATION_MS + INTRO_DELAY_MS;
-  const deck = createFullDeck();
-
-  const p1Slots = createInitialSlots(deck);
-  const p2Slots = createInitialSlots(deck);
-
-  const roomState = {
-    roomId,
-    deck,
-    discardPile: [],
-    turnPlayerId: firstPlayer.ws.id,
-    startedAt: now,
-    endsAt,
-    turnEndsAt: now + INTRO_DELAY_MS + TURN_DURATION_MS,
-    turnDurationMs: TURN_DURATION_MS,
-    isFinished: false,
-    timer: null,
-    turnTimer: null,
-    players: {
-      [p1.ws.id]: {
-        ws: p1.ws,
-        name: p1.playerName,
-        avatar: p1.profile.avatar || null,
-        uid: p1.profile.uid || '',
-        docId: p1.profile.docId,
-        startingCoins: Number(p1.profile.coin) || 0,
-        playerSkillRating: p1.profile.playerSkillRating || 1000,
-        careerWinStreak: p1.profile.winStreak || 0,
-        leagueTier: p1.profile.leagueTier || 'BRONZE',
-        heldCard: null,
-        savedSpecialCards: [],
-        pendingFlipCount: 0,
-        specialFromHeld: false,
-        dryStreak: 0,
-        consecutiveHits: 0,
-        placedThisTurn: false,
-        slots: p1Slots,
-      },
-      [p2.ws.id]: {
-        ws: p2.ws,
-        name: p2.playerName,
-        avatar: p2.profile.avatar || null,
-        uid: p2.profile.uid || '',
-        docId: p2.profile.docId,
-        startingCoins: Number(p2.profile.coin) || 0,
-        playerSkillRating: p2.profile.playerSkillRating || 1000,
-        careerWinStreak: p2.profile.winStreak || 0,
-        leagueTier: p2.profile.leagueTier || 'BRONZE',
-        heldCard: null,
-        savedSpecialCards: [],
-        pendingFlipCount: 0,
-        specialFromHeld: false,
-        dryStreak: 0,
-        consecutiveHits: 0,
-        placedThisTurn: false,
-        slots: p2Slots,
-      },
-    },
-  };
-
-  roomState.timer = setTimeout(() => {
-    handleMatchTimeout(roomId);
-  }, MATCH_DURATION_MS + INTRO_DELAY_MS);
-
-  scheduleTurnTimer(roomState, INTRO_DELAY_MS);
-
-  p1.ws.roomId = roomId;
-  p2.ws.roomId = roomId;
-  rooms.set(roomId, roomState);
-
-  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
-
-  sendMatchFound(p1.ws, p2.ws, roomState);
-  sendMatchFound(p2.ws, p1.ws, roomState);
-}
-
-function sendMatchFound(targetWs, opponentWs, roomState) {
-  const me = roomState.players[targetWs.id];
-  const opp = roomState.players[opponentWs.id];
-  const now = Date.now();
-
-  safeSend(targetWs, {
-    type: 'MATCH_FOUND',
-    roomId: roomState.roomId,
-    yourId: targetWs.id,
-    yourAvatar: me.avatar || null,
-    opponentName: opponentWs.playerName,
-    opponentAvatar: opp.avatar || null,
-    isYourTurn: roomState.turnPlayerId === targetWs.id,
-    remainingMs: Math.max(0, roomState.endsAt - now),
-    turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),
-    turnDurationMs: TURN_DURATION_MS,
-    deckCount: roomState.deck.length,
-    slotCount: SLOT_COUNT,
-    coin: me.startingCoins,
-    yourWinStreak: me.careerWinStreak,
-    yourLeagueTier: me.leagueTier,
-    yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
-    opponentSlots: opp.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
-  });
-}
-
-function handleMatchTimeout(roomId) {
-  const room = rooms.get(roomId);
-  if (!room || room.isFinished) return;
-
-  const [p1Id, p2Id] = Object.keys(room.players);
-  const p1Open = room.players[p1Id].slots.filter((s) => s.revealed).length;
-  const p2Open = room.players[p2Id].slots.filter((s) => s.revealed).length;
-
-  let winnerId = null;
-  if (p1Open > p2Open) {
-    winnerId = p1Id;
-  } else if (p2Open > p1Open) {
-    winnerId = p2Id;
-  }
-
-  finishMatch(room, winnerId, 'TIME_UP');
-}
-
-function handleGameAction(ws, data) {
-  const room = rooms.get(ws.roomId);
-  if (!room || room.isFinished) return;
-
-  if (room.turnPlayerId !== ws.id) {
-    safeSend(ws, {
-      type: 'INVALID_MOVE',
-      code: 'NOT_YOUR_TURN',
-      message: 'Sıra sende değil.',
-    });
-    return;
-  }
-
-  const player = room.players[ws.id];
-  const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
-  const opponent = room.players[opponentId];
-  if (!player || !opponent) return;
-
-  if (player.pendingFlipCount > 0 && data.action !== 'FLIP_OPPONENT_SLOT') {
-    safeSend(ws, {
-      type: 'INVALID_MOVE',
-      code: 'MUST_SELECT_OPPONENT_CARD',
-      message: `Önce rakibin ${player.pendingFlipCount} açık kartını seçmelisin!`,
-    });
-    return;
-  }
-
-  switch (data.action) {
-    case 'DRAW_CARD': {
-      if (player.heldCard !== null) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'ALREADY_HOLDING_CARD',
-          message: 'Önce elindeki kartı tamamlamalısın.',
-        });
-        return;
-      }
-
-      const drawnCard = drawRandomCard(room);
-      player.heldCard = drawnCard;
-      player.placedThisTurn = false;
-      console.log(`[DRAW] ${player.name} çekti: ${drawnCard.type} ${drawnCard.color} ${drawnCard.value} | Kalan: ${room.deck.length}`);
-
-      broadcastRoomState(room, {
-        kind: 'CARD_DRAWN',
-        actorId: ws.id,
-        card: drawnCard,
-      });
-      break;
-    }
-
-    case 'KEEP_SPECIAL_CARD': {
-      const held = player.heldCard;
-      if (!isSpecialCard(held)) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'NOT_SPECIAL_CARD',
-          message: 'Sadece +1 ve +2 kartları elde tutulabilir.',
-        });
-        return;
-      }
-
-      if (!Array.isArray(player.savedSpecialCards)) {
-        player.savedSpecialCards = [];
-      }
-
-      if (player.savedSpecialCards.length >= 5) {
-        const oldest = player.savedSpecialCards.shift();
-        if (oldest) {
-          room.deck.push(oldest);
-          shuffleArray(room.deck);
+    switch (data.action) {
+      case 'DRAW_CARD': {
+        if (player.heldCard !== null) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'ALREADY_HOLDING_CARD',
+            message: 'Önce elindeki kartı tamamlamalısın.',
+          });
+          return;
         }
-      }
 
-      player.savedSpecialCards.push(held);
-      player.heldCard = null;
-      player.placedThisTurn = false;
-      player.consecutiveHits = 0;
+        const drawnCard = drawRandomCard(room);
+        player.heldCard = drawnCard;
+        player.placedThisTurn = false;
+        console.log(`[DRAW] ${player.name} çekti: ${drawnCard.type} ${drawnCard.color} ${drawnCard.value} | Kalan: ${room.deck.length}`);
 
-      room.turnPlayerId = opponentId;
-      scheduleTurnTimer(room, 0);
-
-      console.log(`[KEEP] ${player.name} ${held.type} kartını elde tuttu (Toplam: ${player.savedSpecialCards.length}) -> Sıra ${opponent.name}'e geçti.`);
-
-      broadcastRoomState(room, {
-        kind: 'SPECIAL_KEPT',
-        actorId: ws.id,
-        card: held,
-        nextTurnPlayerId: opponentId,
-      });
-      break;
-    }
-
-    case 'ACTIVATE_SPECIAL_CARD': {
-      const source = data.source === 'SAVED' ? 'SAVED' : 'HELD';
-      const savedList = player.savedSpecialCards || [];
-      const cardIndex = Number.isInteger(Number(data.cardIndex))
-        ? Number(data.cardIndex)
-        : savedList.length - 1;
-
-      const card = source === 'SAVED'
-        ? savedList[cardIndex]
-        : player.heldCard;
-
-      if (!isSpecialCard(card)) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'NO_SPECIAL_CARD',
-          message: 'Kullanılacak +1 veya +2 kartın yok.',
+        broadcastRoomState(room, {
+          kind: 'CARD_DRAWN',
+          actorId: ws.id,
+          card: drawnCard,
         });
-        return;
+        break;
       }
 
-      if (source === 'SAVED' && player.heldCard !== null) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'RESOLVE_HELD_FIRST',
-          message: 'Önce ortadaki açık kartını oyna.',
-        });
-        return;
-      }
+      case 'KEEP_SPECIAL_CARD': {
+        const held = player.heldCard;
+        if (!isSpecialCard(held)) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'NOT_SPECIAL_CARD',
+            message: 'Sadece +1 ve +2 kartları elde tutulabilir.',
+          });
+          return;
+        }
 
-      const oppOpenCount = opponent.slots.filter((s) => s.revealed).length;
-      if (oppOpenCount === 0) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'NO_OPPONENT_OPEN_CARDS',
-          message: 'Rakibin kapatılacak açık kartı yok!',
-        });
-        return;
-      }
+        if (!Array.isArray(player.savedSpecialCards)) {
+          player.savedSpecialCards = [];
+        }
 
-      const neededFlips = card.type === 'PLUS_TWO' ? 2 : 1;
-      const actualFlips = Math.min(neededFlips, oppOpenCount);
+        if (player.savedSpecialCards.length >= 5) {
+          const oldest = player.savedSpecialCards.shift();
+          if (oldest) {
+            room.deck.push(oldest);
+            shuffleArray(room.deck);
+          }
+        }
 
-      if (source === 'SAVED') {
-        player.savedSpecialCards.splice(cardIndex, 1);
-        player.specialFromHeld = false;
-      } else {
+        player.savedSpecialCards.push(held);
         player.heldCard = null;
-        player.specialFromHeld = true;
-      }
-
-      room.deck.push(card);
-      shuffleArray(room.deck);
-
-      player.pendingFlipCount = actualFlips;
-      console.log(`[SPECIAL] ${player.name} ${card.type} (${card.color}) oynadı! Kapatılacak kart: ${actualFlips}`);
-
-      broadcastRoomState(room, {
-        kind: 'SPECIAL_ACTIVATED',
-        actorId: ws.id,
-        card,
-        remainingFlips: actualFlips,
-      });
-      break;
-    }
-
-    case 'FLIP_OPPONENT_SLOT': {
-      if ((player.pendingFlipCount || 0) <= 0) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'NO_PENDING_FLIP',
-          message: 'Şu an rakip kartı seçme hakkın yok.',
-        });
-        return;
-      }
-
-      const targetSlotIndex = Number(data.slotIndex);
-      if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'INVALID_SLOT',
-          message: 'Geçersiz kart yuvası.',
-        });
-        return;
-      }
-
-      const targetSlot = opponent.slots[targetSlotIndex - 1];
-      if (!targetSlot || !targetSlot.revealed) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'SLOT_ALREADY_CLOSED',
-          message: 'Bu kart zaten kapalı, açık bir kart seç!',
-        });
-        return;
-      }
-
-      if (targetSlot.card) {
-        room.deck.push(targetSlot.card);
-        shuffleArray(room.deck);
-      }
-
-      targetSlot.revealed = false;
-      player.pendingFlipCount -= 1;
-
-      const remainingOppOpen = opponent.slots.filter((s) => s.revealed).length;
-      if (remainingOppOpen === 0) {
-        player.pendingFlipCount = 0;
-      }
-
-      console.log(`[FLIP] ${player.name}, ${opponent.name}'in ${targetSlotIndex}. kartını kapattı. Kalan seçim: ${player.pendingFlipCount}`);
-
-      if (player.pendingFlipCount === 0 && player.specialFromHeld) {
-        player.specialFromHeld = false;
+        player.placedThisTurn = false;
         player.consecutiveHits = 0;
+
         room.turnPlayerId = opponentId;
         scheduleTurnTimer(room, 0);
-      }
 
-      broadcastRoomState(room, {
-        kind: 'OPPONENT_CARD_FLIPPED',
-        actorId: ws.id,
-        targetPlayerId: opponentId,
-        slotIndex: targetSlotIndex,
-        remainingFlips: player.pendingFlipCount,
-      });
-      break;
-    }
+        console.log(`[KEEP] ${player.name} ${held.type} kartını elde tuttu (Toplam: ${player.savedSpecialCards.length}) -> Sıra ${opponent.name}'e geçti.`);
 
-    case 'PLACE_CARD': {
-      const held = player.heldCard;
-      if (!held) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'NO_HELD_CARD',
-          message: 'Önce desteden kart çekmelisin.',
+        broadcastRoomState(room, {
+          kind: 'SPECIAL_KEPT',
+          actorId: ws.id,
+          card: held,
+          nextTurnPlayerId: opponentId,
         });
-        return;
+        break;
       }
 
-      if (held.type !== 'NUMBER') {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'SPECIAL_CANNOT_BE_PLACED',
-          message: '+1 ve +2 kartları yuvaya konmaz; kullan veya elde tut.',
+      case 'ACTIVATE_SPECIAL_CARD': {
+        const source = data.source === 'SAVED' ? 'SAVED' : 'HELD';
+        const savedList = player.savedSpecialCards || [];
+        const cardIndex = Number.isInteger(Number(data.cardIndex))
+          ? Number(data.cardIndex)
+          : savedList.length - 1;
+
+        const card = source === 'SAVED'
+          ? savedList[cardIndex]
+          : player.heldCard;
+
+        if (!isSpecialCard(card)) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'NO_SPECIAL_CARD',
+            message: 'Kullanılacak +1 veya +2 kartın yok.',
+          });
+          return;
+        }
+
+        if (source === 'SAVED' && player.heldCard !== null) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'RESOLVE_HELD_FIRST',
+            message: 'Önce ortadaki açık kartını oyna.',
+          });
+          return;
+        }
+
+        const oppOpenCount = opponent.slots.filter((s) => s.revealed).length;
+        if (oppOpenCount === 0) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'NO_OPPONENT_OPEN_CARDS',
+            message: 'Rakibin kapatılacak açık kartı yok!',
+          });
+          return;
+        }
+
+        const neededFlips = card.type === 'PLUS_TWO' ? 2 : 1;
+        const actualFlips = Math.min(neededFlips, oppOpenCount);
+
+        if (source === 'SAVED') {
+          player.savedSpecialCards.splice(cardIndex, 1);
+          player.specialFromHeld = false;
+        } else {
+          player.heldCard = null;
+          player.specialFromHeld = true;
+        }
+
+        room.deck.push(card);
+        shuffleArray(room.deck);
+
+        player.pendingFlipCount = actualFlips;
+        console.log(`[SPECIAL] ${player.name} ${card.type} (${card.color}) oynadı! Kapatılacak kart: ${actualFlips}`);
+
+        broadcastRoomState(room, {
+          kind: 'SPECIAL_ACTIVATED',
+          actorId: ws.id,
+          card,
+          remainingFlips: actualFlips,
         });
-        return;
+        break;
       }
 
-      const targetSlotIndex = Number(data.slotIndex);
-      if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'INVALID_SLOT',
-          message: 'Geçersiz kart yuvası.',
+      case 'FLIP_OPPONENT_SLOT': {
+        if ((player.pendingFlipCount || 0) <= 0) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'NO_PENDING_FLIP',
+            message: 'Şu an rakip kartı seçme hakkın yok.',
+          });
+          return;
+        }
+
+        const targetSlotIndex = Number(data.slotIndex);
+        if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'INVALID_SLOT',
+            message: 'Geçersiz kart yuvası.',
+          });
+          return;
+        }
+
+        const targetSlot = opponent.slots[targetSlotIndex - 1];
+        if (!targetSlot || !targetSlot.revealed) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'SLOT_ALREADY_CLOSED',
+            message: 'Bu kart zaten kapalı, açık bir kart seç!',
+          });
+          return;
+        }
+
+        if (targetSlot.card) {
+          room.deck.push(targetSlot.card);
+          shuffleArray(room.deck);
+        }
+
+        targetSlot.revealed = false;
+        player.pendingFlipCount -= 1;
+
+        const remainingOppOpen = opponent.slots.filter((s) => s.revealed).length;
+        if (remainingOppOpen === 0) {
+          player.pendingFlipCount = 0;
+        }
+
+        console.log(`[FLIP] ${player.name}, ${opponent.name}'in ${targetSlotIndex}. kartını kapattı. Kalan seçim: ${player.pendingFlipCount}`);
+
+        if (player.pendingFlipCount === 0 && player.specialFromHeld) {
+          player.specialFromHeld = false;
+          player.consecutiveHits = 0;
+          room.turnPlayerId = opponentId;
+          scheduleTurnTimer(room, 0);
+        }
+
+        broadcastRoomState(room, {
+          kind: 'OPPONENT_CARD_FLIPPED',
+          actorId: ws.id,
+          targetPlayerId: opponentId,
+          slotIndex: targetSlotIndex,
+          remainingFlips: player.pendingFlipCount,
         });
-        return;
+        break;
       }
 
-      if (held.value < 1 || held.value > SLOT_COUNT) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'MUST_DISCARD_CARD',
-          message: 'Bu kart yuvaya konamaz, kenara atmalısın.',
-        });
-        return;
-      }
+      case 'PLACE_CARD': {
+        const held = player.heldCard;
+        if (!held) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'NO_HELD_CARD',
+            message: 'Önce desteden kart çekmelisin.',
+          });
+          return;
+        }
 
-      if (targetSlotIndex !== held.value) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'WRONG_SLOT',
-          expectedSlot: held.value,
-          message: `Bu kart sadece ${held.value}. yuvaya konabilir.`,
-        });
-        return;
-      }
+        if (held.type !== 'NUMBER') {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'SPECIAL_CANNOT_BE_PLACED',
+            message: '+1 ve +2 kartları yuvaya konmaz; kullan veya elde tut.',
+          });
+          return;
+        }
 
-      const slot = player.slots[targetSlotIndex - 1];
-      if (slot.revealed) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'SLOT_ALREADY_OPEN',
-          message: 'Bu yuva zaten açık, kartı kenara atmalısın.',
-        });
-        return;
-      }
+        const targetSlotIndex = Number(data.slotIndex);
+        if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'INVALID_SLOT',
+            message: 'Geçersiz kart yuvası.',
+          });
+          return;
+        }
 
-      const revealedUnderneathCard = slot.card;
-      slot.card = held;
-      slot.revealed = true;
-      player.heldCard = revealedUnderneathCard;
-      player.placedThisTurn = true;
-      player.dryStreak = 0;
-      player.consecutiveHits = (player.consecutiveHits || 0) + 1;
+        if (held.value < 1 || held.value > SLOT_COUNT) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'MUST_DISCARD_CARD',
+            message: 'Bu kart yuvaya konamaz, kenara atmalısın.',
+          });
+          return;
+        }
 
-      const allOpened = player.slots.every((s) => s.revealed);
-      if (allOpened) {
-        player.heldCard = null;
+        if (targetSlotIndex !== held.value) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'WRONG_SLOT',
+            expectedSlot: held.value,
+            message: `Bu kart sadece ${held.value}. yuvaya konabilir.`,
+          });
+          return;
+        }
+
+        const slot = player.slots[targetSlotIndex - 1];
+        if (slot.revealed) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'SLOT_ALREADY_OPEN',
+            message: 'Bu yuva zaten açık, kartı kenara atmalısın.',
+          });
+          return;
+        }
+
+        const revealedUnderneathCard = slot.card;
+        slot.card = held;
+        slot.revealed = true;
+        player.heldCard = revealedUnderneathCard;
+        player.placedThisTurn = true;
+        player.dryStreak = 0;
+        player.consecutiveHits = (player.consecutiveHits || 0) + 1;
+
+        const allOpened = player.slots.every((s) => s.revealed);
+        if (allOpened) {
+          player.heldCard = null;
+          broadcastRoomState(room, {
+            kind: 'CARD_PLACED',
+            actorId: ws.id,
+            slotIndex: targetSlotIndex,
+            placedCard: held,
+            revealedCard: null,
+          });
+          finishMatch(room, ws.id, 'ALL_SLOTS_OPENED');
+          return;
+        }
+
+        scheduleTurnTimer(room, 0);
+
         broadcastRoomState(room, {
           kind: 'CARD_PLACED',
           actorId: ws.id,
           slotIndex: targetSlotIndex,
           placedCard: held,
-          revealedCard: null,
+          revealedCard: revealedUnderneathCard,
         });
-        finishMatch(room, ws.id, 'ALL_SLOTS_OPENED');
-        return;
+        break;
       }
 
-      scheduleTurnTimer(room, 0);
+      case 'DISCARD_CARD': {
+        const held = player.heldCard;
+        if (!held) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'NO_HELD_CARD',
+            message: 'Atılacak bir kartın yok.',
+          });
+          return;
+        }
 
-      broadcastRoomState(room, {
-        kind: 'CARD_PLACED',
-        actorId: ws.id,
-        slotIndex: targetSlotIndex,
-        placedCard: held,
-        revealedCard: revealedUnderneathCard,
-      });
-      break;
-    }
+        if (isSpecialCard(held)) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'SPECIAL_CANNOT_DISCARD',
+            message: '+1 veya +2 kartını kullanabilir ya da elde tutabilirsin.',
+          });
+          return;
+        }
 
-    case 'DISCARD_CARD': {
-      const held = player.heldCard;
-      if (!held) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'NO_HELD_CARD',
-          message: 'Atılacak bir kartın yok.',
+        if (canPlaceCard(player, held)) {
+          safeSend(ws, {
+            type: 'INVALID_MOVE',
+            code: 'MUST_PLACE_IN_MATCHING_SLOT',
+            expectedSlot: held.value,
+            message: `Önce bu kartı ${held.value}. yuvaya yerleştirmelisin.`,
+          });
+          return;
+        }
+
+        if (!player.placedThisTurn) {
+          player.dryStreak = (player.dryStreak || 0) + 1;
+          player.consecutiveHits = 0;
+        } else {
+          player.dryStreak = 0;
+        }
+        player.placedThisTurn = false;
+
+        room.discardPile.push(held);
+        player.heldCard = null;
+        room.turnPlayerId = opponentId;
+
+        scheduleTurnTimer(room, 0);
+
+        broadcastRoomState(room, {
+          kind: 'CARD_DISCARDED',
+          actorId: ws.id,
+          card: held,
+          nextTurnPlayerId: opponentId,
         });
-        return;
+        break;
       }
-
-      if (isSpecialCard(held)) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'SPECIAL_CANNOT_DISCARD',
-          message: '+1 veya +2 kartını kullanabilir ya da elde tutabilirsin.',
-        });
-        return;
-      }
-
-      if (canPlaceCard(player, held)) {
-        safeSend(ws, {
-          type: 'INVALID_MOVE',
-          code: 'MUST_PLACE_IN_MATCHING_SLOT',
-          expectedSlot: held.value,
-          message: `Önce bu kartı ${held.value}. yuvaya yerleştirmelisin.`,
-        });
-        return;
-      }
-
-      if (!player.placedThisTurn) {
-        player.dryStreak = (player.dryStreak || 0) + 1;
-        player.consecutiveHits = 0;
-      } else {
-        player.dryStreak = 0;
-      }
-      player.placedThisTurn = false;
-
-      room.discardPile.push(held);
-      player.heldCard = null;
-      room.turnPlayerId = opponentId;
-
-      scheduleTurnTimer(room, 0);
-
-      broadcastRoomState(room, {
-        kind: 'CARD_DISCARDED',
-        actorId: ws.id,
-        card: held,
-        nextTurnPlayerId: opponentId,
-      });
-      break;
     }
   }
-}
 
-function removeFromQueue(ws) {
-  matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
-}
-
-function handleDisconnectInRoom(ws) {
-  if (!ws.roomId) return;
-
-  const room = rooms.get(ws.roomId);
-  ws.roomId = null;
-  if (!room || room.isFinished) return;
-
-  const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
-  if (opponentId) {
-    finishMatch(room, opponentId, 'OPPONENT_LEFT');
-  } else {
-    if (room.timer) clearTimeout(room.timer);
-    if (room.turnTimer) clearTimeout(room.turnTimer);
-    rooms.delete(room.roomId);
+  function removeFromQueue(ws) {
+    matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
   }
-}
+
+  function handleDisconnectInRoom(ws) {
+    if (!ws.roomId) return;
+
+    const room = rooms.get(ws.roomId);
+    ws.roomId = null;
+    if (!room || room.isFinished) return;
+
+    const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
+    if (opponentId) {
+      finishMatch(room, opponentId, 'OPPONENT_LEFT');
+    } else {
+      if (room.timer) clearTimeout(room.timer);
+      if (room.turnTimer) clearTimeout(room.turnTimer);
+      rooms.delete(room.roomId);
+    }
+  }

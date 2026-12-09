@@ -7,6 +7,7 @@
   const { randomUUID } = require('crypto');
   const intelligence = require('./player_intelligence');
   const economy = require('./economy');
+  const { getNextFriendsLevels } = require('./friends_match_flow');
 
   const PORT = process.env.PORT || 8080;
   const HEARTBEAT_INTERVAL_MS = 20000;
@@ -821,6 +822,62 @@
 
     rooms.delete(room.roomId);
     console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
+
+    if (room.matchSource === 'friends' && reason !== 'OPPONENT_LEFT') {
+      startNextFriendsLevel(room, friendsProgressByUid);
+    }
+  }
+
+  function startNextFriendsLevel(room, progressByUid) {
+    const players = Object.values(room.players);
+    const levelsByUid = getNextFriendsLevels(
+      progressByUid,
+      players.map((player) => ({ uid: player.uid })),
+    );
+    if (
+      !levelsByUid ||
+      players.some((player) => player.ws?.readyState !== WebSocket.OPEN)
+    ) {
+      return;
+    }
+
+    const [first, second] = players;
+    const toMatchPlayer = (player) => ({
+      ws: player.ws,
+      playerName: player.name,
+      profile: {
+        uid: player.uid,
+        docId: player.docId,
+        username: player.name,
+        avatar: player.avatar,
+        profileFrame: player.profileFrame,
+        coin: player.startingCoins,
+        winStreak: player.careerWinStreak,
+        leagueTier: player.leagueTier,
+        playerSkillRating: player.playerSkillRating,
+      },
+    });
+    const nextRoom = createMatchRoom(
+      toMatchPlayer(first),
+      toMatchPlayer(second),
+      {
+        duration: room.duration,
+        rules: room.rules,
+        friendsLevelByUid: levelsByUid,
+        isFriendsContinuation: true,
+      },
+    );
+
+    for (const player of [first, second]) {
+      const opponent = player === first ? second : first;
+      safeSend(player.ws, {
+        ...buildMatchFoundPayload(player.ws, opponent.ws, nextRoom),
+        type: 'private_room:started',
+        isFriendsContinuation: true,
+        friendsLevel: levelsByUid[player.uid],
+        friendsProgress: progressByUid[player.uid],
+      });
+    }
   }
 
   wss.on('connection', (ws) => {
@@ -1070,6 +1127,7 @@
       uid: profile.uid,
       username: profile.username,
       avatar: profile.avatar || null,
+      profileFrame: profile.profileFrame || 'default',
     };
   }
 
@@ -1469,6 +1527,7 @@
       guestWs: null,
       guestName: null,
       guestAvatar: null,
+      guestProgress: null,
       duration,
       rules,
       ownerProgress,
@@ -1517,9 +1576,10 @@
     }
 
     let profile;
+    let guestProgress;
     try {
       profile = await loadPlayerProfile(ws.uid);
-      await checkFriendsDailyLimit(ws.uid);
+      guestProgress = await checkFriendsDailyLimit(ws.uid);
     } catch (error) {
       privateRoomError(
         ws,
@@ -1545,6 +1605,7 @@
     room.guestWs = ws;
     room.guestName = cleanName(profile.username);
     room.guestAvatar = profile.avatar || null;
+    room.guestProgress = guestProgress;
     ws.privateRoomId = roomId;
     ws.playerName = room.guestName;
     ws.avatar = room.guestAvatar;
@@ -1567,7 +1628,7 @@
       guestAvatar: room.guestAvatar,
       duration: room.duration,
       rules: room.rules,
-      progress: room.ownerProgress,
+      progress: guestProgress,
     });
   }
 
@@ -1793,6 +1854,8 @@
       privateRoomId: privateConfig?.roomId || null,
       duration: durationMinutes,
       rules: privateConfig?.rules || null,
+      friendsLevelByUid: privateConfig?.friendsLevelByUid || null,
+      isFriendsContinuation: privateConfig?.isFriendsContinuation === true,
       deck,
       discardPile: [],
       turnPlayerId: firstPlayer.ws.id,
@@ -1912,6 +1975,10 @@
         roomId: room.roomId,
         duration: room.duration,
         rules: room.rules,
+        friendsLevelByUid: {
+          [room.ownerUid]: room.ownerProgress.level,
+          [room.guestUid]: room.guestProgress?.level || 1,
+        },
       });
       privateRooms.delete(room.roomId);
       const ownerRoomPayload = {
@@ -1950,6 +2017,8 @@
       opponentName: opponentWs.playerName,
       opponentAvatar: opp.avatar || null,
       opponentFrame: opp.profileFrame || 'default',
+      friendsLevel: roomState.friendsLevelByUid?.[me.uid] || 1,
+      isFriendsContinuation: roomState.isFriendsContinuation === true,
       isYourTurn: roomState.turnPlayerId === targetWs.id,
       remainingMs: Math.max(0, roomState.endsAt - now),
       turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),

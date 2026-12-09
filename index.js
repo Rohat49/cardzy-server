@@ -533,6 +533,10 @@
     return name.slice(0, MAX_NAME_LENGTH);
   }
 
+  function normalizeUsername(raw) {
+    return cleanName(raw).toLocaleLowerCase('tr-TR');
+  }
+
   function canPlaceCard(playerState, card) {
     if (!card || card.type !== 'NUMBER') return false;
     const val = card.value;
@@ -1036,6 +1040,15 @@
       }
       return null;
     }
+    const normalized = normalizeUsername(clean);
+    const normalizedSnap = await db.collection('_username_index').doc(normalized).get();
+    if (normalizedSnap.exists) {
+      const uid = normalizedSnap.data()?.uid;
+      if (uid) {
+        const profile = await loadPlayerProfile(uid);
+        return { uid, profile };
+      }
+    }
     const indexSnap = await db.collection('_username_index').doc(clean).get();
     if (indexSnap.exists) {
       const uid = indexSnap.data()?.uid;
@@ -1216,20 +1229,48 @@
           ? db.collection('friendRequests')
           : null;
         const pending = db
-          ? await requests.where('fromUid', '==', ws.uid).get()
+          ? await Promise.all([
+              requests.where('fromUid', '==', ws.uid).get(),
+              requests.where('toUid', '==', ws.uid).get(),
+            ])
           : null;
-        const existing = pending?.docs.find((doc) => {
-          const item = doc.data();
-          return item.toUid === target.uid && item.status === 'pending';
-        });
-        if (existing) {
-          notifyUid(target.uid, {
-            type: 'friend_request:received',
-            requestId: existing.id,
-            fromUid: ws.uid,
-            fromUsername: sender.username,
-            fromAvatar: sender.avatar || null,
+        let existing = pending
+          ? pending.flatMap((snapshot) => snapshot.docs).find((doc) => {
+              const item = doc.data();
+              const isOutgoing = item.fromUid === ws.uid && item.toUid === target.uid;
+              const isIncoming = item.fromUid === target.uid && item.toUid === ws.uid;
+              return (isOutgoing || isIncoming) && item.status === 'pending';
+            })
+          : null;
+        if (!db) {
+          const memoryExisting = [...memoryFriendRequests.entries()].find(([, item]) => {
+            if (item.status !== 'pending') return false;
+            return (item.fromUid === ws.uid && item.toUid === target.uid) ||
+              (item.fromUid === target.uid && item.toUid === ws.uid);
           });
+          if (memoryExisting) {
+            existing = { id: memoryExisting[0], data: () => memoryExisting[1] };
+          }
+        }
+        if (existing) {
+          const existingData = existing.data();
+          if (existingData.fromUid === ws.uid) {
+            notifyUid(target.uid, {
+              type: 'friend_request:received',
+              requestId: existing.id,
+              fromUid: ws.uid,
+              fromUsername: sender.username,
+              fromAvatar: sender.avatar || null,
+            });
+          } else {
+            notifyUid(ws.uid, {
+              type: 'friend_request:received',
+              requestId: existing.id,
+              fromUid: target.uid,
+              fromUsername: target.profile.username,
+              fromAvatar: target.profile.avatar || null,
+            });
+          }
           safeSend(ws, { type: 'friend_request:sent', status: 'already_pending' });
           return;
         }

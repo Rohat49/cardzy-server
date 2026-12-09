@@ -17,6 +17,7 @@
   const SLOT_COUNT = 8;
   const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
   const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
+  const FRIENDS_DAILY_MATCH_LIMIT = 10;
   const PROFILE_FRAME_IDS = new Set([
     'winter',
     'candy',
@@ -233,6 +234,7 @@
       gamesAbandoned: typeof raw.gamesAbandoned === 'number' ? raw.gamesAbandoned : 0,
       leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
       leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
+      friends: Array.isArray(raw.friends) ? raw.friends : [],
     };
 
     const updates = {};
@@ -443,6 +445,7 @@
   const rooms = new Map();
   const privateRooms = new Map();
   const privateInvites = new Map();
+  const memoryFriendRequests = new Map();
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
@@ -726,6 +729,7 @@
   async function finishMatch(room, winnerId, reason) {
     if (!room || room.isFinished) return;
     room.isFinished = true;
+    room.finishReason = reason;
 
     if (room.timer) {
       clearTimeout(room.timer);
@@ -738,9 +742,18 @@
 
     const playerIds = Object.keys(room.players);
     let economyByUid = {};
+    let friendsProgressByUid = {};
     let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
     if (room.matchSource === 'friends') {
       economyByUid = await unchangedMatchEconomy(room);
+      if (reason !== 'OPPONENT_LEFT') {
+        try {
+          friendsProgressByUid = await recordFriendsMatchProgress(room);
+        } catch (error) {
+          console.error(`[!] Arkadaş maç ilerlemesi kaydedilemedi (${room.roomId}): ${error.message}`);
+          friendsProgressByUid = {};
+        }
+      }
     } else if (reason === 'OPPONENT_LEFT') {
       economyByUid = await unchangedMatchEconomy(room);
     } else {
@@ -784,6 +797,8 @@
       safeSend(me.ws, {
         type: 'GAME_OVER',
         roomId: room.roomId,
+        matchSource: room.matchSource || 'matchmaking',
+        gameMode: room.gameMode || 'classic',
         result,
         reason,
         yourOpenCount: myOpen,
@@ -791,6 +806,7 @@
         yourSlots: me.slots,
         opponentSlots: opp.slots,
         economy: economySummary,
+        friendsProgress: friendsProgressByUid[me.uid] || null,
         leagues: LEAGUES,
       });
 
@@ -837,6 +853,10 @@
           handlePrivateRoomJoin(ws, data);
           break;
 
+        case 'private_room:start':
+          handlePrivateRoomStart(ws, data);
+          break;
+
         case 'private_room:invite':
           handlePrivateRoomInvite(ws, data);
           break;
@@ -852,6 +872,18 @@
         case 'private_room:cancel':
         case 'private_room:leave':
           handlePrivateRoomLeave(ws, data);
+          break;
+
+        case 'friend_request:send':
+          handleFriendRequestSend(ws, data);
+          break;
+
+        case 'friend_request:accept':
+          handleFriendRequestAccept(ws, data);
+          break;
+
+        case 'friend_request:decline':
+          handleFriendRequestDecline(ws, data);
           break;
 
         case 'FIND_MATCH':
@@ -969,6 +1001,9 @@
       const uid = await verifyClientAuth(request);
       ws.uid = uid;
       safeSend(ws, { type: 'AUTHENTICATED', uid });
+      notifyPendingFriendRequests(ws).catch((err) => {
+        console.warn(`[FRIEND REQUEST] Bekleyen istekler gönderilemedi (${uid}): ${err.message}`);
+      });
     } catch (err) {
       console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
       safeSend(ws, {
@@ -1017,6 +1052,318 @@
     return null;
   }
 
+  function friendEntry(profile) {
+    return {
+      uid: profile.uid,
+      username: profile.username,
+      avatar: profile.avatar || null,
+    };
+  }
+
+  function hasFriend(profile, uid) {
+    return Array.isArray(profile?.friends) &&
+      profile.friends.some((friend) =>
+        friend && typeof friend === 'object' && friend.uid === uid,
+      );
+  }
+
+  function notifyUid(uid, payload) {
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN && client.uid === uid) {
+        safeSend(client, payload);
+      }
+    }
+  }
+
+  function utcDateKey(now = new Date()) {
+    return now.toISOString().slice(0, 10);
+  }
+
+  async function getFriendsProgress(uid) {
+    const today = utcDateKey();
+    const profile = await loadPlayerProfile(uid);
+    let raw = profile;
+    if (db) {
+      const snap = await db.collection('users').doc(profile.docId).get();
+      raw = snap.data() || {};
+    }
+    const matchesToday = raw.friendsMatchesDate === today
+      ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
+      : 0;
+    return {
+      matchesToday,
+      remainingToday: Math.max(0, FRIENDS_DAILY_MATCH_LIMIT - matchesToday),
+      level: Math.min(10, Math.max(1, matchesToday + 1)),
+      date: today,
+    };
+  }
+
+  async function checkFriendsDailyLimit(uid) {
+    const progress = await getFriendsProgress(uid);
+    if (progress.remainingToday <= 0) throw new Error('FRIENDS_DAILY_LIMIT');
+    return progress;
+  }
+
+  async function recordFriendsMatchProgress(room) {
+    const today = utcDateKey();
+    const playerIds = Object.keys(room.players);
+    const progressByUid = {};
+    if (!db) {
+      for (const id of playerIds) {
+        const player = room.players[id];
+        const profile = memoryUserStore.get(player.uid) || player.profile || {};
+        const current = profile.friendsMatchesDate === today
+          ? Math.max(0, Number(profile.friendsMatchesToday) || 0)
+          : 0;
+        const matchesToday = Math.min(FRIENDS_DAILY_MATCH_LIMIT, current + 1);
+        profile.friendsMatchesDate = today;
+        profile.friendsMatchesToday = matchesToday;
+        profile.friendsLevel = Math.min(10, matchesToday);
+        memoryUserStore.set(player.uid, profile);
+        progressByUid[player.uid] = {
+          matchesToday,
+          remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
+          completedLevel: Math.min(10, matchesToday),
+          nextLevel: Math.min(10, matchesToday + 1),
+          isFinalLevel: matchesToday === 10,
+        };
+      }
+      return progressByUid;
+    }
+
+    const ledgerRef = db.collection('matchResults').doc(room.roomId);
+    const refs = playerIds.map((id) =>
+      db.collection('users').doc(room.players[id].docId),
+    );
+    return db.runTransaction(async (tx) => {
+      const ledger = await tx.get(ledgerRef);
+      if (ledger.exists && ledger.data()?.friendsProgressByUid) {
+        return ledger.data().friendsProgressByUid;
+      }
+      const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
+      const updates = [];
+      for (let i = 0; i < playerIds.length; i += 1) {
+        const player = room.players[playerIds[i]];
+        const raw = snapshots[i].data() || {};
+        const current = raw.friendsMatchesDate === today
+          ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
+          : 0;
+        if (current >= FRIENDS_DAILY_MATCH_LIMIT) {
+          throw new Error('FRIENDS_DAILY_LIMIT');
+        }
+        const matchesToday = current + 1;
+        const progress = {
+          matchesToday,
+          remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
+          completedLevel: Math.min(10, matchesToday),
+          nextLevel: Math.min(10, matchesToday + 1),
+          isFinalLevel: matchesToday === 10,
+        };
+        progressByUid[player.uid] = progress;
+        updates.push({
+          ref: refs[i],
+          data: {
+            friendsMatchesDate: today,
+            friendsMatchesToday: matchesToday,
+            friendsLevel: progress.nextLevel,
+            lastFriendsMatchAt: ServerTimestamp(),
+          },
+        });
+      }
+      for (const update of updates) tx.set(update.ref, update.data, { merge: true });
+      tx.set(ledgerRef, {
+        roomId: room.roomId,
+        matchSource: 'friends',
+        reason: room.finishReason || 'COMPLETED',
+        friendsProgressByUid: progressByUid,
+        completedAt: ServerTimestamp(),
+      }, { merge: true });
+      return progressByUid;
+    });
+  }
+
+    async function notifyPendingFriendRequests(ws) {
+      if (!db || !ws.uid) return;
+      const snapshot = await db.collection('friendRequests')
+        .where('toUid', '==', ws.uid)
+        .get();
+      for (const doc of snapshot.docs) {
+        const request = doc.data();
+        if (request.status !== 'pending') continue;
+        safeSend(ws, {
+          type: 'friend_request:received',
+          requestId: doc.id,
+          fromUid: request.fromUid,
+          fromUsername: request.fromUsername,
+          fromAvatar: request.fromAvatar || null,
+        });
+      }
+    }
+
+    async function handleFriendRequestSend(ws, request) {
+      if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+      try {
+        const sender = await loadPlayerProfile(ws.uid);
+        const target = await resolveUsername(request?.username);
+        if (!target) return privateRoomError(ws, 'USER_NOT_FOUND', 'Bu kullanıcı adı bulunamadı.');
+        if (target.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendine istek gönderemezsin.');
+        if (hasFriend(sender, target.uid)) {
+          safeSend(ws, { type: 'friend_request:sent', status: 'already_friends' });
+          return;
+        }
+
+        const requests = db
+          ? db.collection('friendRequests')
+          : null;
+        const pending = db
+          ? await requests.where('fromUid', '==', ws.uid).get()
+          : null;
+        const existing = pending?.docs.find((doc) => {
+          const item = doc.data();
+          return item.toUid === target.uid && item.status === 'pending';
+        });
+        if (existing) {
+          notifyUid(target.uid, {
+            type: 'friend_request:received',
+            requestId: existing.id,
+            fromUid: ws.uid,
+            fromUsername: sender.username,
+            fromAvatar: sender.avatar || null,
+          });
+          safeSend(ws, { type: 'friend_request:sent', status: 'already_pending' });
+          return;
+        }
+
+        const requestId = randomUUID();
+        const payload = {
+          fromUid: ws.uid,
+          fromUsername: sender.username,
+          fromAvatar: sender.avatar || null,
+          toUid: target.uid,
+          toUsername: target.profile.username,
+          status: 'pending',
+          createdAt: ServerTimestamp(),
+        };
+        if (db) {
+          await requests.doc(requestId).create(payload);
+        } else {
+          memoryFriendRequests.set(requestId, {
+            ...payload,
+            createdAt: Date.now(),
+          });
+        }
+        notifyUid(target.uid, {
+          type: 'friend_request:received',
+          requestId,
+          fromUid: ws.uid,
+          fromUsername: sender.username,
+          fromAvatar: sender.avatar || null,
+        });
+        safeSend(ws, { type: 'friend_request:sent', status: 'sent', username: target.profile.username });
+      } catch (error) {
+        console.error(`[FRIEND REQUEST] İstek gönderilemedi (${ws.uid}): ${error.message}`);
+        privateRoomError(ws, 'FRIEND_REQUEST_FAILED', 'Arkadaşlık isteği gönderilemedi.');
+      }
+    }
+
+    async function handleFriendRequestAccept(ws, request) {
+      if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+      const requestId = String(request?.requestId || '');
+      try {
+        let requestData;
+        let requestRef;
+        if (db) {
+          requestRef = db.collection('friendRequests').doc(requestId);
+          const requestSnap = await requestRef.get();
+          requestData = requestSnap.exists ? requestSnap.data() : null;
+        } else {
+          requestData = memoryFriendRequests.get(requestId) || null;
+        }
+        if (!requestData || requestData.toUid !== ws.uid || requestData.status !== 'pending') {
+          return privateRoomError(ws, 'FRIEND_REQUEST_INVALID', 'Arkadaşlık isteği artık geçerli değil.');
+        }
+
+        const sender = await loadPlayerProfile(requestData.fromUid);
+        const receiver = await loadPlayerProfile(ws.uid);
+        if (db) {
+          const senderRef = db.collection('users').doc(sender.docId);
+          const receiverRef = db.collection('users').doc(receiver.docId);
+          await db.runTransaction(async (tx) => {
+            const [latestRequest, senderSnap, receiverSnap] = await Promise.all([
+              tx.get(requestRef),
+              tx.get(senderRef),
+              tx.get(receiverRef),
+            ]);
+            if (!latestRequest.exists || latestRequest.data()?.status !== 'pending' ||
+                latestRequest.data()?.toUid !== ws.uid) {
+              throw new Error('FRIEND_REQUEST_INVALID');
+            }
+            const senderFriends = Array.isArray(senderSnap.data()?.friends)
+              ? [...senderSnap.data().friends]
+              : [];
+            const receiverFriends = Array.isArray(receiverSnap.data()?.friends)
+              ? [...receiverSnap.data().friends]
+              : [];
+            if (!senderFriends.some((friend) => friend?.uid === ws.uid)) {
+              senderFriends.push(friendEntry(receiver));
+            }
+            if (!receiverFriends.some((friend) => friend?.uid === sender.uid)) {
+              receiverFriends.push(friendEntry(sender));
+            }
+            tx.update(senderRef, { friends: senderFriends });
+            tx.update(receiverRef, { friends: receiverFriends });
+            tx.update(requestRef, { status: 'accepted', processedAt: ServerTimestamp() });
+          });
+        } else {
+          const senderFriends = Array.isArray(sender.friends) ? sender.friends : [];
+          const receiverFriends = Array.isArray(receiver.friends) ? receiver.friends : [];
+          if (!senderFriends.some((friend) => friend?.uid === ws.uid)) senderFriends.push(friendEntry(receiver));
+          if (!receiverFriends.some((friend) => friend?.uid === sender.uid)) receiverFriends.push(friendEntry(sender));
+          sender.friends = senderFriends;
+          receiver.friends = receiverFriends;
+          memoryUserStore.set(sender.uid, sender);
+          memoryUserStore.set(receiver.uid, receiver);
+          memoryFriendRequests.set(requestId, { ...requestData, status: 'accepted' });
+        }
+
+        const accepted = { type: 'friend_request:accepted', username: sender.username };
+        safeSend(ws, accepted);
+        notifyUid(sender.uid, {
+          type: 'friend_request:accepted',
+          username: receiver.username,
+        });
+      } catch (error) {
+        console.warn(`[FRIEND REQUEST] Kabul edilemedi (${requestId}): ${error.message}`);
+        privateRoomError(ws, 'FRIEND_REQUEST_ACCEPT_FAILED', 'Arkadaşlık isteği kabul edilemedi.');
+      }
+    }
+
+    async function handleFriendRequestDecline(ws, request) {
+      if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+      const requestId = String(request?.requestId || '');
+      try {
+        if (db) {
+          const requestRef = db.collection('friendRequests').doc(requestId);
+          await db.runTransaction(async (tx) => {
+            const snapshot = await tx.get(requestRef);
+            const data = snapshot.data();
+            if (!snapshot.exists || data?.toUid !== ws.uid || data.status !== 'pending') {
+              throw new Error('FRIEND_REQUEST_INVALID');
+            }
+            tx.update(requestRef, { status: 'declined', processedAt: ServerTimestamp() });
+          });
+        } else {
+          const item = memoryFriendRequests.get(requestId);
+          if (!item || item.toUid !== ws.uid || item.status !== 'pending') {
+            throw new Error('FRIEND_REQUEST_INVALID');
+          }
+          memoryFriendRequests.set(requestId, { ...item, status: 'declined' });
+        }
+        safeSend(ws, { type: 'friend_request:declined' });
+      } catch (error) {
+        privateRoomError(ws, 'FRIEND_REQUEST_DECLINE_FAILED', 'İstek reddedilemedi.');
+      }
+    }
   function generatePrivateRoomId() {
     let roomId;
     do {
@@ -1034,7 +1381,7 @@
         return;
       }
     }
-    if (ws.roomId || uidIsAlreadyPlaying(ws.uid)) {
+    if (ws.roomId || ws.privateRoomId || uidIsAlreadyPlaying(ws.uid)) {
       privateRoomError(ws, 'ALREADY_IN_ROOM', 'Zaten aktif bir maçın veya odan var.');
       return;
     }
@@ -1044,11 +1391,26 @@
     }
 
     let profile;
+    let ownerProgress;
     try {
       profile = await loadPlayerProfile(ws.uid);
-    } catch (_) {
-      privateRoomError(ws, 'PROFILE_LOAD_FAILED', 'Oyuncu profili yüklenemedi.');
+      ownerProgress = await checkFriendsDailyLimit(ws.uid);
+    } catch (error) {
+      privateRoomError(
+        ws,
+        error.message === 'FRIENDS_DAILY_LIMIT'
+          ? 'FRIENDS_DAILY_LIMIT'
+          : 'PROFILE_LOAD_FAILED',
+        error.message === 'FRIENDS_DAILY_LIMIT'
+          ? 'Bugünkü 10 arkadaş maç hakkını tamamladın.'
+          : 'Oyuncu profili yüklenemedi.',
+      );
       return;
+    }
+    if ([...privateRooms.values()].some((room) =>
+      room.ownerUid === ws.uid || room.guestUid === ws.uid,
+    )) {
+      return privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
     }
     const duration = Number(request?.duration) === 5 ? 5 : 3;
     const rules = {
@@ -1068,6 +1430,7 @@
       guestAvatar: null,
       duration,
       rules,
+      ownerProgress,
       status: 'waiting',
       createdAt: Date.now(),
     };
@@ -1082,6 +1445,7 @@
       ownerAvatar: room.ownerAvatar,
       duration,
       rules,
+      progress: room.ownerProgress,
     });
   }
 
@@ -1100,14 +1464,41 @@
     if (room.status !== 'waiting') return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda başlamış veya dolu.');
     if (room.ownerUid === ws.uid) return privateRoomError(ws, 'OWNER_CANNOT_JOIN', 'Oda sahibin katılamazsın.');
     if (room.guestUid) return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
-    if (ws.roomId || uidIsAlreadyPlaying(ws.uid)) return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
+    if (
+      ws.roomId ||
+      ws.privateRoomId ||
+      uidIsAlreadyPlaying(ws.uid) ||
+      [...privateRooms.values()].some((active) =>
+        active.ownerUid === ws.uid || active.guestUid === ws.uid,
+      )
+    ) {
+      return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
+    }
 
     let profile;
     try {
       profile = await loadPlayerProfile(ws.uid);
-    } catch (_) {
-      privateRoomError(ws, 'PROFILE_LOAD_FAILED', 'Oyuncu profili yüklenemedi.');
+      await checkFriendsDailyLimit(ws.uid);
+    } catch (error) {
+      privateRoomError(
+        ws,
+        error.message === 'FRIENDS_DAILY_LIMIT'
+          ? 'FRIENDS_DAILY_LIMIT'
+          : 'PROFILE_LOAD_FAILED',
+        error.message === 'FRIENDS_DAILY_LIMIT'
+          ? 'Oyuncunun bugünkü arkadaş maç hakkı dolmuş.'
+          : 'Oyuncu profili yüklenemedi.',
+      );
       return;
+    }
+    if (room.status !== 'waiting' || room.guestUid) {
+      return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
+    }
+    if ([...privateRooms.values()].some((active) =>
+      active.roomId !== roomId &&
+      (active.ownerUid === ws.uid || active.guestUid === ws.uid),
+    )) {
+      return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
     }
     room.guestUid = ws.uid;
     room.guestWs = ws;
@@ -1124,6 +1515,7 @@
       guestAvatar: room.guestAvatar,
       duration: room.duration,
       rules: room.rules,
+      progress: room.ownerProgress,
     });
     safeSend(ws, {
       type: 'private_room:joined',
@@ -1134,7 +1526,28 @@
       guestAvatar: room.guestAvatar,
       duration: room.duration,
       rules: room.rules,
+      progress: room.ownerProgress,
     });
+  }
+
+  async function handlePrivateRoomStart(ws, request) {
+    const roomId = String(request?.roomId || ws.privateRoomId || '').trim();
+    const room = privateRooms.get(roomId);
+    if (!room || room.ownerUid !== ws.uid) {
+      return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
+    }
+    if (room.status !== 'waiting') {
+      return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda zaten başlatıldı.');
+    }
+    if (!room.guestUid || !room.guestWs || room.guestWs.readyState !== WebSocket.OPEN) {
+      return privateRoomError(ws, 'PLAYER_NOT_READY', 'Başlatmak için arkadaşının katılmasını bekle.');
+    }
+    try {
+      await checkFriendsDailyLimit(room.ownerUid);
+      await checkFriendsDailyLimit(room.guestUid);
+    } catch (_) {
+      return privateRoomError(ws, 'FRIENDS_DAILY_LIMIT', 'Oyunculardan birinin günlük arkadaş maç hakkı dolmuş.');
+    }
     startPrivateRoom(room);
   }
 
@@ -1144,10 +1557,26 @@
     if (!room || room.ownerUid !== ws.uid) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
     if (room.status !== 'waiting' || room.guestUid) return privateRoomError(ws, 'ROOM_NOT_AVAILABLE', 'Oda artık davet almıyor.');
 
-    const resolved = await resolveUsername(request?.username);
-    if (!resolved) return privateRoomError(ws, 'USER_NOT_FOUND', 'Kullanıcı bulunamadı.');
-    if (resolved.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendini davet edemezsin.');
-    if (uidIsAlreadyPlaying(resolved.uid)) return privateRoomError(ws, 'TARGET_IN_MATCH', 'Oyuncu zaten bir maçta.');
+    let resolved;
+    try {
+      resolved = await resolveUsername(request?.username);
+      if (!resolved) return privateRoomError(ws, 'USER_NOT_FOUND', 'Kullanıcı bulunamadı.');
+      if (resolved.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendini davet edemezsin.');
+      const ownerProfile = await loadPlayerProfile(ws.uid);
+      if (!hasFriend(ownerProfile, resolved.uid)) {
+        return privateRoomError(ws, 'NOT_FRIENDS', 'Önce arkadaşlık isteği gönderip kabul edilmesini bekle.');
+      }
+      if (uidIsAlreadyPlaying(resolved.uid)) return privateRoomError(ws, 'TARGET_IN_MATCH', 'Oyuncu zaten bir maçta.');
+      await checkFriendsDailyLimit(resolved.uid);
+    } catch (error) {
+      return privateRoomError(
+        ws,
+        error.message === 'FRIENDS_DAILY_LIMIT' ? 'FRIENDS_DAILY_LIMIT' : 'USER_LOOKUP_FAILED',
+        error.message === 'FRIENDS_DAILY_LIMIT'
+          ? 'Arkadaşının günlük maç hakkı dolmuş.'
+          : 'Arkadaş oyuncu doğrulanamadı.',
+      );
+    }
 
     const inviteId = randomUUID();
     privateInvites.set(inviteId, {
@@ -1222,7 +1651,7 @@
   }
 
   async function handleFindMatch(ws, request) {
-    if (ws.roomId) {
+    if (ws.roomId || ws.privateRoomId) {
       safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
       return;
     }
@@ -1385,12 +1814,15 @@
 
     p1.ws.roomId = roomId;
     p2.ws.roomId = roomId;
+    p1.ws.privateRoomId = null;
+    p2.ws.privateRoomId = null;
     rooms.set(roomId, roomState);
 
     console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
 
     sendMatchFound(p1.ws, p2.ws, roomState);
     sendMatchFound(p2.ws, p1.ws, roomState);
+    return roomState;
   }
 
   function startPrivateRoom(room) {
@@ -1435,23 +1867,21 @@
         profile: guestProfile,
       };
       room.status = 'started';
-      createMatchRoom(p1, p2, {
+      const match = createMatchRoom(p1, p2, {
         roomId: room.roomId,
         duration: room.duration,
         rules: room.rules,
       });
       privateRooms.delete(room.roomId);
       const ownerRoomPayload = {
+        ...buildMatchFoundPayload(room.ownerWs, room.guestWs, match),
         type: 'private_room:started',
-        matchSource: 'friends',
-        gameMode: 'private_room',
-        roomId: room.roomId,
-        duration: room.duration,
-        rules: room.rules,
-        opponentName: room.guestName,
+        privateRoomCode: room.roomId,
       };
       const guestRoomPayload = {
-        ...ownerRoomPayload,
+        ...buildMatchFoundPayload(room.guestWs, room.ownerWs, match),
+        type: 'private_room:started',
+        privateRoomCode: room.roomId,
         opponentName: room.ownerName,
       };
       safeSend(room.ownerWs, ownerRoomPayload);
@@ -1459,12 +1889,12 @@
     }, 700);
   }
 
-  function sendMatchFound(targetWs, opponentWs, roomState) {
+  function buildMatchFoundPayload(targetWs, opponentWs, roomState) {
     const me = roomState.players[targetWs.id];
     const opp = roomState.players[opponentWs.id];
     const now = Date.now();
 
-    safeSend(targetWs, {
+    return {
       type: 'MATCH_FOUND',
       roomId: roomState.roomId,
       matchSource: roomState.matchSource,
@@ -1473,6 +1903,7 @@
       duration: roomState.duration,
       rules: roomState.rules,
       yourId: targetWs.id,
+      yourName: me.name,
       yourAvatar: me.avatar || null,
       yourFrame: me.profileFrame || 'default',
       opponentName: opponentWs.playerName,
@@ -1489,7 +1920,11 @@
       yourLeagueTier: me.leagueTier,
       yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
       opponentSlots: opp.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
-    });
+    };
+  }
+
+  function sendMatchFound(targetWs, opponentWs, roomState) {
+    safeSend(targetWs, buildMatchFoundPayload(targetWs, opponentWs, roomState));
   }
 
   function handleMatchTimeout(roomId) {

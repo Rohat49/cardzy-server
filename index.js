@@ -17,6 +17,16 @@
   const SLOT_COUNT = 8;
   const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
   const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
+  const PROFILE_FRAME_IDS = new Set([
+    'winter',
+    'candy',
+    'makine',
+    'forest',
+    'king',
+    'witch',
+    'sea',
+    'train',
+  ]);
 
   // --- KLASİK MOD EKONOMİ SABİTLERİ ---
   const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
@@ -203,6 +213,9 @@
       avatar: typeof raw.avatar === 'string' && raw.avatar.trim()
         ? raw.avatar.trim()
         : null,
+      profileFrame: PROFILE_FRAME_IDS.has(raw.profileFrame)
+        ? raw.profileFrame
+        : 'default',
       coin: typeof raw.coin === 'number' ? raw.coin : 1000,
       diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
       winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
@@ -371,6 +384,9 @@
       for (const item of updated) byUid[item.uid] = item.economy;
       tx.set(ledgerRef, {
         roomId: room.roomId,
+        matchSource: room.matchSource || 'matchmaking',
+        gameMode: room.gameMode || 'classic',
+        privateRoomId: room.privateRoomId || null,
         reason,
         startedAt: TimestampFromMillis(room.startedAt),
         durationSeconds,
@@ -425,6 +441,8 @@
 
   let matchmakingQueue = [];
   const rooms = new Map();
+  const privateRooms = new Map();
+  const privateInvites = new Map();
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
@@ -438,7 +456,7 @@
     return arr;
   }
 
-  function createFullDeck() {
+  function createFullDeck(rules = null) {
     const deck = [];
     for (let copy = 0; copy < 2; copy++) {
       for (const color of CARD_COLORS) {
@@ -448,8 +466,12 @@
       }
     }
     for (const color of CARD_COLORS) {
-      deck.push({ type: 'PLUS_ONE', value: 1, color });
-      deck.push({ type: 'PLUS_TWO', value: 2, color });
+      if (!rules || rules.plusOneEnabled !== false) {
+        deck.push({ type: 'PLUS_ONE', value: 1, color });
+      }
+      if (!rules || rules.plusTwoEnabled !== false) {
+        deck.push({ type: 'PLUS_TWO', value: 2, color });
+      }
     }
     return shuffleArray(deck);
   }
@@ -467,7 +489,7 @@
       room.discardPile = [topCard];
       console.log(`[♻️] Oda ${room.roomId}: Iskarta karıştırıldı, yeni deste: ${room.deck.length} kart`);
     } else {
-      room.deck = createFullDeck();
+      room.deck = createFullDeck(room.rules);
       console.log(`[♻️] Oda ${room.roomId}: Yeni deste açıldı`);
     }
   }
@@ -609,6 +631,7 @@
           id: pid,
           name: me.name,
           avatar: me.avatar || null,
+          profileFrame: me.profileFrame || 'default',
           heldCard: me.heldCard,
           savedSpecialCards: me.savedSpecialCards || [],
           pendingFlipCount: me.pendingFlipCount || 0,
@@ -622,6 +645,7 @@
           id: oppId,
           name: opp.name,
           avatar: opp.avatar || null,
+          profileFrame: opp.profileFrame || 'default',
           heldCard: opp.heldCard,
           savedSpecialCards: opp.savedSpecialCards || [],
           pendingFlipCount: opp.pendingFlipCount || 0,
@@ -715,7 +739,9 @@
     const playerIds = Object.keys(room.players);
     let economyByUid = {};
     let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
-    if (reason === 'OPPONENT_LEFT') {
+    if (room.matchSource === 'friends') {
+      economyByUid = await unchangedMatchEconomy(room);
+    } else if (reason === 'OPPONENT_LEFT') {
       economyByUid = await unchangedMatchEconomy(room);
     } else {
       try {
@@ -803,6 +829,31 @@
           handleSocketAuthentication(ws, data);
           break;
 
+        case 'private_room:create':
+          handlePrivateRoomCreate(ws, data);
+          break;
+
+        case 'private_room:join':
+          handlePrivateRoomJoin(ws, data);
+          break;
+
+        case 'private_room:invite':
+          handlePrivateRoomInvite(ws, data);
+          break;
+
+        case 'private_room:accept_invite':
+          handlePrivateRoomAcceptInvite(ws, data);
+          break;
+
+        case 'private_room:decline_invite':
+          handlePrivateRoomDeclineInvite(ws, data);
+          break;
+
+        case 'private_room:cancel':
+        case 'private_room:leave':
+          handlePrivateRoomLeave(ws, data);
+          break;
+
         case 'FIND_MATCH':
           handleFindMatch(ws, data);
           break;
@@ -857,6 +908,7 @@
     ws.on('close', () => {
       console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
       removeFromQueue(ws);
+      handlePrivateRoomLeave(ws);
       handleDisconnectInRoom(ws);
     });
 
@@ -924,6 +976,248 @@
         code: 'AUTH_REQUIRED',
         message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
       });
+    }
+  }
+
+  function privateRoomError(ws, code, message) {
+    safeSend(ws, { type: 'private_room:error', code, message });
+  }
+
+  function uidIsAlreadyPlaying(uid) {
+    return [...rooms.values()].some((room) =>
+      !room.isFinished &&
+      Object.values(room.players).some((player) => player.uid === uid),
+    );
+  }
+
+  async function resolveUsername(username) {
+    const clean = typeof username === 'string' ? username.trim() : '';
+    if (!clean) return null;
+    if (!db) {
+      for (const [uid, profile] of memoryUserStore.entries()) {
+        if (String(profile.username || '').toLowerCase() === clean.toLowerCase()) {
+          return { uid, profile: { ...profile, uid } };
+        }
+      }
+      return null;
+    }
+    const indexSnap = await db.collection('_username_index').doc(clean).get();
+    if (indexSnap.exists) {
+      const uid = indexSnap.data()?.uid;
+      if (uid) {
+        const profile = await loadPlayerProfile(uid);
+        return { uid, profile };
+      }
+    }
+    const direct = await db.collection('users').doc(clean).get();
+    if (direct.exists) {
+      const data = direct.data();
+      if (data?.uid) return { uid: data.uid, profile: await loadPlayerProfile(data.uid) };
+    }
+    return null;
+  }
+
+  function generatePrivateRoomId() {
+    let roomId;
+    do {
+      roomId = String(Math.floor(100000 + Math.random() * 900000));
+    } while (privateRooms.has(roomId));
+    return roomId;
+  }
+
+  async function handlePrivateRoomCreate(ws, request) {
+    if (!ws.uid) {
+      try {
+        ws.uid = await verifyClientAuth(request);
+      } catch (_) {
+        privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+        return;
+      }
+    }
+    if (ws.roomId || uidIsAlreadyPlaying(ws.uid)) {
+      privateRoomError(ws, 'ALREADY_IN_ROOM', 'Zaten aktif bir maçın veya odan var.');
+      return;
+    }
+    if ([...privateRooms.values()].some((room) => room.ownerUid === ws.uid || room.guestUid === ws.uid)) {
+      privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
+      return;
+    }
+
+    let profile;
+    try {
+      profile = await loadPlayerProfile(ws.uid);
+    } catch (_) {
+      privateRoomError(ws, 'PROFILE_LOAD_FAILED', 'Oyuncu profili yüklenemedi.');
+      return;
+    }
+    const duration = Number(request?.duration) === 5 ? 5 : 3;
+    const rules = {
+      plusOneEnabled: request?.rules?.plusOneEnabled !== false,
+      plusTwoEnabled: request?.rules?.plusTwoEnabled !== false,
+    };
+    const roomId = generatePrivateRoomId();
+    const room = {
+      roomId,
+      ownerUid: ws.uid,
+      ownerWs: ws,
+      ownerName: cleanName(profile.username),
+      ownerAvatar: profile.avatar || null,
+      guestUid: null,
+      guestWs: null,
+      guestName: null,
+      guestAvatar: null,
+      duration,
+      rules,
+      status: 'waiting',
+      createdAt: Date.now(),
+    };
+    ws.privateRoomId = roomId;
+    privateRooms.set(roomId, room);
+    ws.avatar = profile.avatar || null;
+    ws.playerName = room.ownerName;
+    safeSend(ws, {
+      type: 'private_room:created',
+      roomId,
+      ownerName: room.ownerName,
+      ownerAvatar: room.ownerAvatar,
+      duration,
+      rules,
+    });
+  }
+
+  async function handlePrivateRoomJoin(ws, request) {
+    if (!ws.uid) {
+      try {
+        ws.uid = await verifyClientAuth(request);
+      } catch (_) {
+        privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+        return;
+      }
+    }
+    const roomId = String(request?.roomId || '').trim();
+    const room = privateRooms.get(roomId);
+    if (!room) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
+    if (room.status !== 'waiting') return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda başlamış veya dolu.');
+    if (room.ownerUid === ws.uid) return privateRoomError(ws, 'OWNER_CANNOT_JOIN', 'Oda sahibin katılamazsın.');
+    if (room.guestUid) return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
+    if (ws.roomId || uidIsAlreadyPlaying(ws.uid)) return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
+
+    let profile;
+    try {
+      profile = await loadPlayerProfile(ws.uid);
+    } catch (_) {
+      privateRoomError(ws, 'PROFILE_LOAD_FAILED', 'Oyuncu profili yüklenemedi.');
+      return;
+    }
+    room.guestUid = ws.uid;
+    room.guestWs = ws;
+    room.guestName = cleanName(profile.username);
+    room.guestAvatar = profile.avatar || null;
+    ws.privateRoomId = roomId;
+    ws.playerName = room.guestName;
+    ws.avatar = room.guestAvatar;
+
+    safeSend(room.ownerWs, {
+      type: 'private_room:player_joined',
+      roomId,
+      guestName: room.guestName,
+      guestAvatar: room.guestAvatar,
+      duration: room.duration,
+      rules: room.rules,
+    });
+    safeSend(ws, {
+      type: 'private_room:joined',
+      roomId,
+      ownerName: room.ownerName,
+      ownerAvatar: room.ownerAvatar,
+      guestName: room.guestName,
+      guestAvatar: room.guestAvatar,
+      duration: room.duration,
+      rules: room.rules,
+    });
+    startPrivateRoom(room);
+  }
+
+  async function handlePrivateRoomInvite(ws, request) {
+    const roomId = String(request?.roomId || '').trim();
+    const room = privateRooms.get(roomId);
+    if (!room || room.ownerUid !== ws.uid) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
+    if (room.status !== 'waiting' || room.guestUid) return privateRoomError(ws, 'ROOM_NOT_AVAILABLE', 'Oda artık davet almıyor.');
+
+    const resolved = await resolveUsername(request?.username);
+    if (!resolved) return privateRoomError(ws, 'USER_NOT_FOUND', 'Kullanıcı bulunamadı.');
+    if (resolved.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendini davet edemezsin.');
+    if (uidIsAlreadyPlaying(resolved.uid)) return privateRoomError(ws, 'TARGET_IN_MATCH', 'Oyuncu zaten bir maçta.');
+
+    const inviteId = randomUUID();
+    privateInvites.set(inviteId, {
+      inviteId,
+      roomId,
+      senderUid: ws.uid,
+      senderName: room.ownerName,
+      targetUid: resolved.uid,
+      expiresAt: Date.now() + 60 * 1000,
+    });
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN && client.uid === resolved.uid) {
+        safeSend(client, {
+          type: 'private_room:invite_received',
+          inviteId,
+          roomId,
+          inviterName: room.ownerName,
+          duration: room.duration,
+          rules: room.rules,
+          expiresAt: Date.now() + 60 * 1000,
+        });
+      }
+    }
+    safeSend(ws, { type: 'private_room:invite_sent', inviteId, roomId, username: resolved.profile.username });
+  }
+
+  function handlePrivateRoomAcceptInvite(ws, request) {
+    const invite = privateInvites.get(String(request?.inviteId || ''));
+    if (!invite) return privateRoomError(ws, 'INVITE_INVALID', 'Geçersiz davet.');
+    if (invite.targetUid !== ws.uid) return privateRoomError(ws, 'INVITE_INVALID', 'Bu davet sana ait değil.');
+    if (Date.now() > invite.expiresAt) {
+      privateInvites.delete(invite.inviteId);
+      return privateRoomError(ws, 'INVITE_EXPIRED', 'Davetin süresi doldu.');
+    }
+    privateInvites.delete(invite.inviteId);
+    handlePrivateRoomJoin(ws, { roomId: invite.roomId, uid: ws.uid });
+  }
+
+  function handlePrivateRoomDeclineInvite(ws, request) {
+    const invite = privateInvites.get(String(request?.inviteId || ''));
+    if (!invite) return;
+    privateInvites.delete(invite.inviteId);
+    const room = privateRooms.get(invite.roomId);
+    if (room?.ownerWs) {
+      safeSend(room.ownerWs, {
+        type: 'private_room:invite_declined',
+        inviteId: invite.inviteId,
+        roomId: invite.roomId,
+      });
+    }
+  }
+
+  function handlePrivateRoomLeave(ws) {
+    const roomId = ws.privateRoomId;
+    if (!roomId) return;
+    const room = privateRooms.get(roomId);
+    if (!room) return;
+    if (room.ownerUid === ws.uid) {
+      if (room.status === 'waiting') {
+        if (room.guestWs) safeSend(room.guestWs, { type: 'private_room:error', code: 'ROOM_CANCELLED', message: 'Oda sahibi odayı iptal etti.' });
+        privateRooms.delete(roomId);
+        ws.privateRoomId = null;
+      }
+    } else if (room.guestUid === ws.uid && room.status === 'waiting') {
+      room.guestUid = null;
+      room.guestWs = null;
+      room.guestName = null;
+      room.guestAvatar = null;
+      ws.privateRoomId = null;
+      safeSend(room.ownerWs, { type: 'private_room:player_left', roomId });
     }
   }
 
@@ -1010,18 +1304,25 @@
     }
   }
 
-  function createMatchRoom(p1, p2) {
+  function createMatchRoom(p1, p2, privateConfig = null) {
     const roomId = randomUUID().slice(0, 8);
     const firstPlayer = Math.random() < 0.5 ? p1 : p2;
     const now = Date.now();
-    const endsAt = now + MATCH_DURATION_MS + INTRO_DELAY_MS;
-    const deck = createFullDeck();
+    const durationMinutes = privateConfig?.duration || 3;
+    const matchDurationMs = privateConfig ? durationMinutes * 60 * 1000 : MATCH_DURATION_MS;
+    const endsAt = now + matchDurationMs + INTRO_DELAY_MS;
+    const deck = createFullDeck(privateConfig?.rules || null);
 
     const p1Slots = createInitialSlots(deck);
     const p2Slots = createInitialSlots(deck);
 
     const roomState = {
       roomId,
+      matchSource: privateConfig ? 'friends' : 'matchmaking',
+      gameMode: privateConfig ? 'private_room' : 'classic',
+      privateRoomId: privateConfig?.roomId || null,
+      duration: durationMinutes,
+      rules: privateConfig?.rules || null,
       deck,
       discardPile: [],
       turnPlayerId: firstPlayer.ws.id,
@@ -1037,6 +1338,7 @@
           ws: p1.ws,
           name: p1.playerName,
           avatar: p1.profile.avatar || null,
+          profileFrame: p1.profile.profileFrame || 'default',
           uid: p1.profile.uid || '',
           docId: p1.profile.docId,
           startingCoins: Number(p1.profile.coin) || 0,
@@ -1056,6 +1358,7 @@
           ws: p2.ws,
           name: p2.playerName,
           avatar: p2.profile.avatar || null,
+          profileFrame: p2.profile.profileFrame || 'default',
           uid: p2.profile.uid || '',
           docId: p2.profile.docId,
           startingCoins: Number(p2.profile.coin) || 0,
@@ -1076,7 +1379,7 @@
 
     roomState.timer = setTimeout(() => {
       handleMatchTimeout(roomId);
-    }, MATCH_DURATION_MS + INTRO_DELAY_MS);
+    }, matchDurationMs + INTRO_DELAY_MS);
 
     scheduleTurnTimer(roomState, INTRO_DELAY_MS);
 
@@ -1090,6 +1393,72 @@
     sendMatchFound(p2.ws, p1.ws, roomState);
   }
 
+  function startPrivateRoom(room) {
+    if (!room || room.status !== 'waiting') return;
+    room.status = 'starting';
+    const payload = {
+      type: 'private_room:starting',
+      matchSource: 'friends',
+      gameMode: 'private_room',
+      roomId: room.roomId,
+      duration: room.duration,
+      rules: room.rules,
+      ownerName: room.ownerName,
+      guestName: room.guestName,
+    };
+    safeSend(room.ownerWs, payload);
+    safeSend(room.guestWs, payload);
+
+    setTimeout(async () => {
+      if (!privateRooms.has(room.roomId)) return;
+      let ownerProfile;
+      let guestProfile;
+      try {
+        ownerProfile = await loadPlayerProfile(room.ownerUid);
+        guestProfile = await loadPlayerProfile(room.guestUid);
+      } catch (err) {
+        privateRoomError(room.ownerWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
+        privateRoomError(room.guestWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
+        privateRooms.delete(room.roomId);
+        return;
+      }
+      const p1 = {
+        ws: room.ownerWs,
+        playerName: room.ownerName,
+        uid: room.ownerUid,
+        profile: ownerProfile,
+      };
+      const p2 = {
+        ws: room.guestWs,
+        playerName: room.guestName,
+        uid: room.guestUid,
+        profile: guestProfile,
+      };
+      room.status = 'started';
+      createMatchRoom(p1, p2, {
+        roomId: room.roomId,
+        duration: room.duration,
+        rules: room.rules,
+      });
+      privateRooms.delete(room.roomId);
+      const ownerRoomPayload = {
+        type: 'private_room:started',
+        matchSource: 'friends',
+        gameMode: 'private_room',
+        roomId: room.roomId,
+        duration: room.duration,
+        rules: room.rules,
+        opponentName: room.guestName,
+      };
+      const guestRoomPayload = {
+        ...ownerRoomPayload,
+        opponentName: room.ownerName,
+      };
+      safeSend(room.ownerWs, ownerRoomPayload);
+      safeSend(room.guestWs, guestRoomPayload);
+    }, 700);
+  }
+
   function sendMatchFound(targetWs, opponentWs, roomState) {
     const me = roomState.players[targetWs.id];
     const opp = roomState.players[opponentWs.id];
@@ -1098,10 +1467,17 @@
     safeSend(targetWs, {
       type: 'MATCH_FOUND',
       roomId: roomState.roomId,
+      matchSource: roomState.matchSource,
+      gameMode: roomState.gameMode,
+      privateRoomId: roomState.privateRoomId,
+      duration: roomState.duration,
+      rules: roomState.rules,
       yourId: targetWs.id,
       yourAvatar: me.avatar || null,
+      yourFrame: me.profileFrame || 'default',
       opponentName: opponentWs.playerName,
       opponentAvatar: opp.avatar || null,
+      opponentFrame: opp.profileFrame || 'default',
       isYourTurn: roomState.turnPlayerId === targetWs.id,
       remainingMs: Math.max(0, roomState.endsAt - now),
       turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),

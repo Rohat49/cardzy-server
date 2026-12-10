@@ -276,7 +276,7 @@ async function settleMatch(room, winnerId, reason) {
     for (const entry of entries) {
       const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
       const beforeCoins = Number(profile.coin) || 0;
-      const isAbandoned = reason === 'OPPONENT_LEFT' && entry.result === 'LOSS';
+      const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && entry.result === 'LOSS';
       const stats = intelligence.recordMatch(profile, {
         result: entry.result,
         durationSeconds,
@@ -331,7 +331,7 @@ async function settleMatch(room, winnerId, reason) {
       const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
       const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
       const newRank = calculateBracketRank(currentCoins, leagueCfg);
-      const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
+      const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && result === 'LOSS';
       const stats = intelligence.recordMatch(data, {
         result,
         durationSeconds,
@@ -760,12 +760,14 @@ async function finishMatch(room, winnerId, reason) {
   }
 
   const playerIds = Object.keys(room.players);
+  const isForfeitOrLeave = reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED';
   let economyByUid = {};
   let friendsProgressByUid = {};
-  let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
+  let effectiveWinnerId = winnerId;
+
   if (room.matchSource === 'friends') {
     economyByUid = await unchangedMatchEconomy(room);
-    if (reason !== 'OPPONENT_LEFT') {
+    if (!isForfeitOrLeave) {
       try {
         friendsProgressByUid = await recordFriendsMatchProgress(room);
       } catch (error) {
@@ -773,8 +775,6 @@ async function finishMatch(room, winnerId, reason) {
         friendsProgressByUid = {};
       }
     }
-  } else if (reason === 'OPPONENT_LEFT') {
-    economyByUid = await unchangedMatchEconomy(room);
   } else {
     try {
       economyByUid = await settleMatch(room, effectiveWinnerId, reason);
@@ -837,7 +837,7 @@ async function finishMatch(room, winnerId, reason) {
   rooms.delete(room.roomId);
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
 
-  if (room.matchSource === 'friends' && reason !== 'OPPONENT_LEFT') {
+  if (room.matchSource === 'friends' && !isForfeitOrLeave) {
     startNextFriendsLevel(room, friendsProgressByUid);
   }
 }
@@ -970,8 +970,12 @@ wss.on('connection', (ws) => {
         safeSend(ws, { type: 'CANCELLED' });
         break;
 
+      case 'FORFEIT_MATCH':
+        handleDisconnectInRoom(ws, 'PLAYER_FORFEITED');
+        break;
+
       case 'LEAVE_ROOM':
-        handleDisconnectInRoom(ws);
+        handleDisconnectInRoom(ws, 'OPPONENT_LEFT');
         break;
 
       case 'GAME_ACTION':
@@ -1016,7 +1020,7 @@ wss.on('connection', (ws) => {
     console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
     removeFromQueue(ws);
     handlePrivateRoomLeave(ws);
-    handleDisconnectInRoom(ws);
+    handleDisconnectInRoom(ws, 'OPPONENT_LEFT');
   });
 
   ws.on('error', (err) => {
@@ -2442,7 +2446,7 @@ function removeFromQueue(ws) {
   matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
 }
 
-function handleDisconnectInRoom(ws) {
+function handleDisconnectInRoom(ws, reason = 'OPPONENT_LEFT') {
   if (!ws.roomId) return;
 
   const room = rooms.get(ws.roomId);
@@ -2451,7 +2455,7 @@ function handleDisconnectInRoom(ws) {
 
   const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
   if (opponentId) {
-    finishMatch(room, opponentId, 'OPPONENT_LEFT');
+    finishMatch(room, opponentId, reason);
   } else {
     if (room.timer) clearTimeout(room.timer);
     if (room.turnTimer) clearTimeout(room.turnTimer);

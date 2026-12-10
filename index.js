@@ -1,706 +1,716 @@
-  const http = require('http');
-  const WebSocket = require('ws');
-  const admin = require('firebase-admin');
-  const { getApps, initializeApp, cert } = require('firebase-admin/app');
-  const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
-  const { getAuth } = require('firebase-admin/auth');
-  const { randomUUID } = require('crypto');
-  const intelligence = require('./player_intelligence');
-  const economy = require('./economy');
-  const { getNextFriendsLevels } = require('./friends_match_flow');
+'use strict';
 
-  const PORT = process.env.PORT || 8080;
-  const HEARTBEAT_INTERVAL_MS = 20000;
-  const MAX_NAME_LENGTH = 16;
-  const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
-  const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
-  const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
-  const SLOT_COUNT = 8;
-  const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
-  const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
-  const FRIENDS_DAILY_MATCH_LIMIT = 10;
-  const PROFILE_FRAME_IDS = new Set([
-    'winter',
-    'candy',
-    'makine',
-    'forest',
-    'king',
-    'witch',
-    'sea',
-    'train',
-  ]);
+const http = require('http');
+const WebSocket = require('ws');
+const admin = require('firebase-admin');
+const { getApps, initializeApp, cert } = require('firebase-admin/app');
+const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
+const { getAuth } = require('firebase-admin/auth');
+const { randomUUID } = require('crypto');
+const intelligence = require('./player_intelligence');
+const economy = require('./economy');
+const { getNextFriendsLevels } = require('./friends_match_flow');
 
-  // --- KLASİK MOD EKONOMİ SABİTLERİ ---
-  const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
-  const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
-  const AD_POLICY_CONFIG = Object.freeze({
-    ...intelligence.DEFAULT_AD_CONFIG,
-    minimumInterstitialIntervalSeconds: Number(process.env.AD_INTERSTITIAL_COOLDOWN_SECONDS) || intelligence.DEFAULT_AD_CONFIG.minimumInterstitialIntervalSeconds,
-    maximumInterstitialsPerSession: Number(process.env.AD_MAX_INTERSTITIALS_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumInterstitialsPerSession,
-    maximumRewardedAdsPerSession: Number(process.env.AD_MAX_REWARDED_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumRewardedAdsPerSession,
-  });
+const PORT = process.env.PORT || 8080;
+const HEARTBEAT_INTERVAL_MS = 20000;
+const MAX_NAME_LENGTH = 16;
+const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
+const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
+const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
+const SLOT_COUNT = 8;
+const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
+const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
+const FRIENDS_DAILY_MATCH_LIMIT = 10;
+const PROFILE_FRAME_IDS = new Set([
+  'winter',
+  'candy',
+  'makine',
+  'forest',
+  'king',
+  'witch',
+  'sea',
+  'train',
+]);
 
-  // --- HAFTALIK ALTIN LİG TABLOSU (Madalya WebP yolları şimdilik boş) ---
-  const LEAGUES = [
-    { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
-    { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, medalWebp: '' },
-    { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, medalWebp: '' },
-    { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, medalWebp: '' },
-    { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, medalWebp: '' },
-  ];
+// --- KLASİK MOD EKONOMİ SABİTLERİ ---
+const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
+const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
+const AD_POLICY_CONFIG = Object.freeze({
+  ...intelligence.DEFAULT_AD_CONFIG,
+  minimumInterstitialIntervalSeconds: Number(process.env.AD_INTERSTITIAL_COOLDOWN_SECONDS) || intelligence.DEFAULT_AD_CONFIG.minimumInterstitialIntervalSeconds,
+  maximumInterstitialsPerSession: Number(process.env.AD_MAX_INTERSTITIALS_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumInterstitialsPerSession,
+  maximumRewardedAdsPerSession: Number(process.env.AD_MAX_REWARDED_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumRewardedAdsPerSession,
+});
 
-  // --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
-  let db = null;
-  let firebaseAuth = null;
-  let authReady = false;
+// --- HAFTALIK ALTIN LİG TABLOSU ---
+const LEAGUES = [
+  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
+  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, medalWebp: '' },
+  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, medalWebp: '' },
+  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, medalWebp: '' },
+  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, medalWebp: '' },
+];
 
-  function parseServiceAccountEnv(rawEnv) {
-    if (typeof rawEnv !== 'string' || !rawEnv.trim()) {
-      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON ortam değişkeni boş veya tanımlı değil.');
-    }
+// --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
+let db = null;
+let firebaseAuth = null;
+let authReady = false;
 
-    let parsed;
-    try {
-      parsed = JSON.parse(rawEnv.trim());
-    } catch (_) {
-      // Render env içinde satır sonları gerçek newline olarak girilmişse kaçışlayıp tekrar dene
-      const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
-      parsed = JSON.parse(sanitized);
-    }
-
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON geçerli bir JSON nesnesi değil.');
-    }
-
-    if (typeof parsed.private_key === 'string' && parsed.private_key.length > 0) {
-      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
-    } else {
-      throw new Error('Service account içinde private_key alanı eksik veya geçersiz.');
-    }
-
-    if (typeof parsed.client_email !== 'string' || !parsed.client_email.trim()) {
-      throw new Error('Service account içinde client_email alanı eksik.');
-    }
-
-    if (typeof parsed.project_id !== 'string' || !parsed.project_id.trim()) {
-      throw new Error('Service account içinde project_id alanı eksik.');
-    }
-
-    return parsed;
+function parseServiceAccountEnv(rawEnv) {
+  if (typeof rawEnv !== 'string' || !rawEnv.trim()) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON ortam değişkeni boş veya tanımlı değil.');
   }
 
+  let parsed;
   try {
-    const existingApps = typeof getApps === 'function'
-      ? getApps()
-      : (Array.isArray(admin?.apps) ? admin.apps : []);
+    parsed = JSON.parse(rawEnv.trim());
+  } catch (_) {
+    const sanitized = rawEnv.trim().replace(/\r?\n/g, '\\n');
+    parsed = JSON.parse(sanitized);
+  }
 
-    if (existingApps.length === 0) {
-      if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-        const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-        if (typeof initializeApp === 'function' && typeof cert === 'function') {
-          initializeApp({ credential: cert(serviceAccount) });
-        } else {
-          admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-        }
-      } else if (typeof initializeApp === 'function') {
-        initializeApp();
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON geçerli bir JSON nesnesi değil.');
+  }
+
+  if (typeof parsed.private_key === 'string' && parsed.private_key.length > 0) {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  } else {
+    throw new Error('Service account içinde private_key alanı eksik veya geçersiz.');
+  }
+
+  if (typeof parsed.client_email !== 'string' || !parsed.client_email.trim()) {
+    throw new Error('Service account içinde client_email alanı eksik.');
+  }
+
+  if (typeof parsed.project_id !== 'string' || !parsed.project_id.trim()) {
+    throw new Error('Service account içinde project_id alanı eksik.');
+  }
+
+  return parsed;
+}
+
+try {
+  const existingApps = typeof getApps === 'function'
+    ? getApps()
+    : (Array.isArray(admin?.apps) ? admin.apps : []);
+
+  if (existingApps.length === 0) {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      const serviceAccount = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      if (typeof initializeApp === 'function' && typeof cert === 'function') {
+        initializeApp({ credential: cert(serviceAccount) });
       } else {
-        admin.initializeApp();
+        admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
       }
-    }
-
-    firebaseAuth = typeof getAuth === 'function'
-      ? getAuth()
-      : (typeof admin?.auth === 'function' ? admin.auth() : null);
-    authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
-
-    db = typeof getFirestore === 'function'
-      ? getFirestore()
-      : (typeof admin?.firestore === 'function' ? admin.firestore() : null);
-
-    console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
-  } catch (err) {
-    console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
-    authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
-  }
-
-  const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin.firestore.FieldValue.serverTimestamp());
-  const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admin.firestore.Timestamp.fromMillis(ms));
-
-  const memoryUserStore = new Map();
-
-  function getLeagueIndex(leagueId) {
-    const idx = LEAGUES.findIndex((l) => l.id === leagueId);
-    return idx === -1 ? 0 : idx;
-  }
-
-  function getLeagueConfig(leagueId) {
-    return LEAGUES[getLeagueIndex(leagueId)];
-  }
-
-  // Pazartesi 00:00 UTC bazlı haftalık anahtar (örn: "2026-W48")
-  function getCurrentWeekKey(nowMs = Date.now()) {
-    const d = new Date(nowMs);
-    const dayNum = d.getUTCDay() || 7;
-    d.setUTCDate(d.getUTCDate() + 4 - dayNum);
-    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-    const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
-    return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
-  }
-
-  // Oyuncunun altın miktarına göre 50 kişilik lig havuzundaki tahmini sırasını (1..50) hesaplar
-  function calculateBracketRank(coins, leagueConfig) {
-    const target = leagueConfig.targetCoins;
-    const ratio = Math.max(0, Math.min(1.25, coins / target));
-    const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
-    return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
-  }
-
-  async function loadPlayerProfile(uid) {
-    if (typeof uid !== 'string' || !uid) throw new Error('AUTH_REQUIRED');
-    const currentWeek = getCurrentWeekKey();
-
-    if (!db) {
-      const existing = memoryUserStore.get(uid) || {
-        ...intelligence.PLAYER_DEFAULTS,
-        username: 'Player',
-        coin: 1000,
-        diamond: 1,
-        uid,
-        winStreak: 0,
-        totalWins: 0,
-        totalMatches: 0,
-        totalLosses: 0,
-        leagueTier: 'BRONZE',
-        leagueWeekKey: currentWeek,
-        playerSkillRating: 1000,
-      };
-      memoryUserStore.set(uid, existing);
-      return existing;
-    }
-
-    const indexRef = db.collection('_player_index').doc(uid);
-    const indexSnap = await indexRef.get();
-    const indexedId = indexSnap.data()?.playerId;
-    let playerDoc = null;
-    if (typeof indexedId === 'string' && indexedId) {
-      const indexed = await db.collection('users').doc(indexedId).get();
-      if (indexed.exists && indexed.data()?.uid === uid) playerDoc = indexed;
-    }
-    if (!playerDoc) {
-      const query = await db.collection('users').where('uid', '==', uid).limit(5).get();
-      if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
-      playerDoc = query.docs.find((doc) => doc.id === indexedId) || query.docs[0];
-      await indexRef.set({ playerId: playerDoc.id }, { merge: true });
-    }
-    const userRef = playerDoc.ref;
-    const snap = playerDoc;
-
-    const raw = snap.data() || {};
-    const missing = intelligence.missingProfileFields(raw);
-    if (Object.keys(missing).length) {
-      await db.runTransaction(async (tx) => {
-        const latest = await tx.get(userRef);
-        const latestData = latest.data() || {};
-        const stillMissing = intelligence.missingProfileFields(latestData);
-        if (Object.keys(stillMissing).length) {
-          tx.set(userRef, stillMissing, { merge: true });
-        }
-      });
-    }
-    const profile = {
-      uid,
-      docId: playerDoc.id,
-      username: raw.username || 'Player',
-      avatar: typeof raw.avatar === 'string' && raw.avatar.trim()
-        ? raw.avatar.trim()
-        : null,
-      profileFrame: PROFILE_FRAME_IDS.has(raw.profileFrame)
-        ? raw.profileFrame
-        : 'default',
-      coin: typeof raw.coin === 'number' ? raw.coin : 1000,
-      diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
-      winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
-      totalWins: typeof raw.totalWins === 'number' ? raw.totalWins : 0,
-      totalMatches: typeof raw.totalMatches === 'number' ? raw.totalMatches : 0,
-      totalLosses: typeof raw.totalLosses === 'number' ? raw.totalLosses : 0,
-      totalGamesStarted: typeof raw.totalGamesStarted === 'number' ? raw.totalGamesStarted : 0,
-      totalGamesCompleted: typeof raw.totalGamesCompleted === 'number' ? raw.totalGamesCompleted : 0,
-      playerSkillRating: typeof raw.playerSkillRating === 'number' ? raw.playerSkillRating : 1000,
-      consecutiveWins: typeof raw.consecutiveWins === 'number' ? raw.consecutiveWins : 0,
-      consecutiveLosses: typeof raw.consecutiveLosses === 'number' ? raw.consecutiveLosses : 0,
-      recentResults: Array.isArray(raw.recentResults) ? raw.recentResults.slice(-20) : [],
-      averageMatchDuration: typeof raw.averageMatchDuration === 'number' ? raw.averageMatchDuration : 0,
-      totalMatchDuration: typeof raw.totalMatchDuration === 'number' ? raw.totalMatchDuration : 0,
-      gamesAbandoned: typeof raw.gamesAbandoned === 'number' ? raw.gamesAbandoned : 0,
-      leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
-      leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
-      friends: Array.isArray(raw.friends) ? raw.friends : [],
-    };
-
-    const updates = {};
-
-    if (profile.leagueWeekKey !== currentWeek) {
-      const currentIdx = getLeagueIndex(profile.leagueTier);
-      const currentCfg = LEAGUES[currentIdx];
-
-      if (profile.coin >= currentCfg.targetCoins && currentIdx < LEAGUES.length - 1) {
-        profile.leagueTier = LEAGUES[currentIdx + 1].id;
-        console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
-      }
-      profile.leagueWeekKey = currentWeek;
-      updates.leagueTier = profile.leagueTier;
-      updates.leagueWeekKey = currentWeek;
-    }
-
-    if (Object.keys(updates).length > 0) {
-      await userRef.set(updates, { merge: true });
-    }
-
-    profile.leagueIndex = getLeagueIndex(profile.leagueTier);
-    return profile;
-  }
-
-  async function settleMatch(room, winnerId, reason) {
-    const playerIds = Object.keys(room.players);
-    const entries = playerIds.map((id) => {
-      const player = room.players[id];
-      const opponentId = playerIds.find((otherId) => otherId !== id);
-      const result = winnerId ? (winnerId === id ? 'WIN' : 'LOSS') : 'DRAW';
-      return { id, player, opponent: room.players[opponentId], result };
-    });
-    if (winnerId && !room.players[winnerId]) throw new Error('INVALID_WINNER');
-    const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
-    const byUid = {};
-
-    if (!db) {
-      for (const entry of entries) {
-        const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
-        const beforeCoins = Number(profile.coin) || 0;
-        const isAbandoned = reason === 'OPPONENT_LEFT' && entry.result === 'LOSS';
-        const stats = intelligence.recordMatch(profile, {
-          result: entry.result,
-          durationSeconds,
-          opponentUid: entry.opponent.uid,
-          opponentRating: entry.opponent.playerSkillRating,
-          abandoned: isAbandoned,
-        });
-        const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
-        const { currentCoins } = coinOutcome;
-        Object.assign(profile, stats, { coin: currentCoins });
-        memoryUserStore.set(entry.player.uid, profile);
-        byUid[entry.player.uid] = {
-          currentCoins,
-          ...coinOutcome,
-          completedThreeStreak: false,
-          ...stats,
-        };
-      }
-      return byUid;
-    }
-
-    const ledgerRef = db.collection('matchResults').doc(room.roomId);
-    return db.runTransaction(async (tx) => {
-      const ledger = await tx.get(ledgerRef);
-      const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
-      if (ledger.exists && cachedEconomy) return cachedEconomy;
-
-      const indexRefs = entries.map(({ player }) =>
-        db.collection('_player_index').doc(player.uid),
-      );
-      const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
-      const refs = entries.map(({ player }, index) => {
-        const playerId = indexSnapshots[index].data()?.playerId || player.docId;
-        return db.collection('users').doc(playerId);
-      });
-      const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
-      const profiles = snapshots.map((snap, index) => {
-        if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
-          throw new Error('PLAYER_PROFILE_NOT_FOUND');
-        }
-        return snap.data();
-      });
-      const updated = [];
-      for (let i = 0; i < entries.length; i += 1) {
-        const { player, opponent, result } = entries[i];
-        const data = profiles[i];
-        const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
-        const beforeCoins = Math.max(0, Number(data.coin) || 0);
-        const oldStreak = Math.max(0, Number(data.winStreak) || 0);
-        const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
-        const coinOutcome = economy.coinsForResult(result, beforeCoins);
-        const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
-        const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
-        const newRank = calculateBracketRank(currentCoins, leagueCfg);
-        const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
-        const stats = intelligence.recordMatch(data, {
-          result,
-          durationSeconds,
-          opponentUid: opponent.uid,
-          opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
-          abandoned: isAbandoned,
-        });
-        stats.winStreak = nextStreak;
-        const payload = {
-          ...stats,
-          coin: currentCoins,
-          leagueTier: data.leagueTier || 'BRONZE',
-          lastMatchAt: ServerTimestamp(),
-          lastMatchResult: result,
-        };
-        if (isAbandoned) {
-          payload.adCooldownUntil = TimestampFromMillis(
-            Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
-          );
-        }
-        tx.set(refs[i], payload, { merge: true });
-        const adDecision = intelligence.canShowInterstitial({
-          ...data,
-          consecutiveLosses: stats.consecutiveLosses,
-          adCooldownUntil: isAbandoned
-            ? Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000
-            : data.adCooldownUntil,
-        }, { matchFinished: true, config: AD_POLICY_CONFIG });
-        updated.push({
-          uid: player.uid,
-          economy: {
-            settlementConfirmed: true,
-            username: player.name,
-            leagueTier: payload.leagueTier,
-            leagueName: leagueCfg.name,
-            leagueTargetCoins: leagueCfg.targetCoins,
-            preMatchCoins: beforeCoins,
-            currentCoins,
-            netGoldDelta,
-            goldEarned,
-            goldLost,
-            completedThreeStreak: false,
-            winStreak: nextStreak,
-            playerSkillRating: stats.playerSkillRating,
-            interstitialEligible: adDecision.allowed,
-            oldRank,
-            newRank,
-            rankDelta: oldRank - newRank,
-          },
-        });
-      }
-      for (const item of updated) byUid[item.uid] = item.economy;
-      tx.set(ledgerRef, {
-        roomId: room.roomId,
-        matchSource: room.matchSource || 'matchmaking',
-        gameMode: room.gameMode || 'classic',
-        privateRoomId: room.privateRoomId || null,
-        reason,
-        startedAt: TimestampFromMillis(room.startedAt),
-        durationSeconds,
-        settledAt: ServerTimestamp(),
-        economyByUid: byUid,
-      });
-      return byUid;
-    });
-  }
-
-  async function unchangedMatchEconomy(room) {
-    const result = {};
-    for (const player of Object.values(room.players)) {
-      let currentCoins = Number(player.startingCoins) || 0;
-      if (db && player.uid) {
-        try {
-          const profile = await loadPlayerProfile(player.uid);
-          currentCoins = Number(profile.coin) || 0;
-        } catch (error) {
-          console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
-        }
-      } else if (!db && player.uid) {
-        currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
-      }
-      result[player.uid] = {
-        settlementConfirmed: true,
-        currentCoins,
-        netGoldDelta: 0,
-        goldEarned: 0,
-        goldLost: 0,
-        winStreak: Number(player.careerWinStreak) || 0,
-        completedThreeStreak: false,
-        leagueTier: player.leagueTier || 'BRONZE',
-        playerSkillRating: Number(player.playerSkillRating) || 1000,
-        voided: true,
-      };
-    }
-    return result;
-  }
-
-  const server = http.createServer((req, res) => {
-    if (req.url === '/' || req.url === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-
-  const wss = new WebSocket.Server({ server, maxPayload: 16 * 1024 });
-
-  let matchmakingQueue = [];
-  const rooms = new Map();
-  const privateRooms = new Map();
-  const privateInvites = new Map();
-  const memoryFriendRequests = new Map();
-
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
-  });
-
-  function shuffleArray(arr) {
-    for (let i = arr.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [arr[i], arr[j]] = [arr[j], arr[i]];
-    }
-    return arr;
-  }
-
-  function createFullDeck(rules = null) {
-    const deck = [];
-    for (let copy = 0; copy < 2; copy++) {
-      for (const color of CARD_COLORS) {
-        for (let value = 0; value <= 9; value++) {
-          deck.push({ type: 'NUMBER', value, color });
-        }
-      }
-    }
-    for (const color of CARD_COLORS) {
-      if (!rules || rules.plusOneEnabled !== false) {
-        deck.push({ type: 'PLUS_ONE', value: 1, color });
-      }
-      if (!rules || rules.plusTwoEnabled !== false) {
-        deck.push({ type: 'PLUS_TWO', value: 2, color });
-      }
-    }
-    return shuffleArray(deck);
-  }
-
-  function isSpecialCard(card) {
-    return card && (card.type === 'PLUS_ONE' || card.type === 'PLUS_TWO');
-  }
-
-  function ensureDeckHasCards(room) {
-    if (room.deck.length > 0) return;
-
-    if (room.discardPile.length > 1) {
-      const topCard = room.discardPile.pop();
-      room.deck = shuffleArray([...room.discardPile]);
-      room.discardPile = [topCard];
-      console.log(`[♻️] Oda ${room.roomId}: Iskarta karıştırıldı, yeni deste: ${room.deck.length} kart`);
+    } else if (typeof initializeApp === 'function') {
+      initializeApp();
     } else {
-      room.deck = createFullDeck(room.rules);
-      console.log(`[♻️] Oda ${room.roomId}: Yeni deste açıldı`);
+      admin.initializeApp();
     }
   }
 
-  function drawRandomCard(room) {
-    ensureDeckHasCards(room);
-    return room.deck.pop();
+  firebaseAuth = typeof getAuth === 'function'
+    ? getAuth()
+    : (typeof admin?.auth === 'function' ? admin.auth() : null);
+  authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
+
+  db = typeof getFirestore === 'function'
+    ? getFirestore()
+    : (typeof admin?.firestore === 'function' ? admin.firestore() : null);
+
+  console.log('✅ Firestore bağlantısı aktif (UID tabanlı oyuncu profilleri)');
+} catch (err) {
+  console.warn(`⚠️ Firestore başlatılamadı (bellek modu aktif): ${err.message}`);
+  authReady = Boolean(firebaseAuth && typeof firebaseAuth.verifyIdToken === 'function');
+}
+
+const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin.firestore.FieldValue.serverTimestamp());
+const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admin.firestore.Timestamp.fromMillis(ms));
+
+const memoryUserStore = new Map();
+
+function getLeagueIndex(leagueId) {
+  const idx = LEAGUES.findIndex((l) => l.id === leagueId);
+  return idx === -1 ? 0 : idx;
+}
+
+function getLeagueConfig(leagueId) {
+  return LEAGUES[getLeagueIndex(leagueId)];
+}
+
+function getCurrentWeekKey(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function calculateBracketRank(coins, leagueConfig) {
+  const target = leagueConfig.targetCoins;
+  const ratio = Math.max(0, Math.min(1.25, coins / target));
+  const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
+  return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
+}
+
+async function loadPlayerProfile(uid) {
+  if (typeof uid !== 'string' || !uid) throw new Error('AUTH_REQUIRED');
+  const currentWeek = getCurrentWeekKey();
+
+  if (!db) {
+    const existing = memoryUserStore.get(uid) || {
+      ...intelligence.PLAYER_DEFAULTS,
+      username: 'Player',
+      coin: 1000,
+      diamond: 1,
+      uid,
+      winStreak: 0,
+      totalWins: 0,
+      totalMatches: 0,
+      totalLosses: 0,
+      leagueTier: 'BRONZE',
+      leagueWeekKey: currentWeek,
+      playerSkillRating: 1000,
+    };
+    memoryUserStore.set(uid, existing);
+    return existing;
   }
 
-  function createInitialSlots(deck) {
-    const slots = [];
-    for (let i = 1; i <= SLOT_COUNT; i++) {
-      const idx = deck.findIndex((c) => c.type === 'NUMBER');
-      let card;
-      if (idx !== -1) {
-        [card] = deck.splice(idx, 1);
-      } else {
-        card = { type: 'NUMBER', value: Math.floor(Math.random() * 10), color: 'RED' };
+  const indexRef = db.collection('_player_index').doc(uid);
+  const indexSnap = await indexRef.get();
+  const indexedId = indexSnap.data()?.playerId;
+  let playerDoc = null;
+  if (typeof indexedId === 'string' && indexedId) {
+    const indexed = await db.collection('users').doc(indexedId).get();
+    if (indexed.exists && indexed.data()?.uid === uid) playerDoc = indexed;
+  }
+  if (!playerDoc) {
+    const query = await db.collection('users').where('uid', '==', uid).limit(5).get();
+    if (query.empty) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    playerDoc = query.docs.find((doc) => doc.id === indexedId) || query.docs[0];
+    await indexRef.set({ playerId: playerDoc.id }, { merge: true });
+  }
+  const userRef = playerDoc.ref;
+  const snap = playerDoc;
+
+  const raw = snap.data() || {};
+  const missing = intelligence.missingProfileFields(raw);
+  if (Object.keys(missing).length) {
+    await db.runTransaction(async (tx) => {
+      const latest = await tx.get(userRef);
+      const latestData = latest.data() || {};
+      const stillMissing = intelligence.missingProfileFields(latestData);
+      if (Object.keys(stillMissing).length) {
+        tx.set(userRef, stillMissing, { merge: true });
       }
-      slots.push({
-        slotIndex: i,
-        card,
-        revealed: false,
-      });
-    }
-    return slots;
-  }
-
-  function safeSend(ws, payload) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
-  }
-
-  function cleanName(raw) {
-    const name = typeof raw === 'string' ? raw.trim() : '';
-    if (!name) return 'Oyuncu';
-    return name.slice(0, MAX_NAME_LENGTH);
-  }
-
-  function normalizeUsername(raw) {
-    return cleanName(raw).toLocaleLowerCase('tr-TR');
-  }
-
-  function canPlaceCard(playerState, card) {
-    if (!card || card.type !== 'NUMBER') return false;
-    const val = card.value;
-    if (val < 1 || val > SLOT_COUNT) return false;
-    const targetSlot = playerState.slots[val - 1];
-    return Boolean(targetSlot && !targetSlot.revealed);
-  }
-
-  function scheduleTurnTimer(room, extraDelayMs = 0) {
-    if (!room || room.isFinished) return;
-    if (room.turnTimer) {
-      clearTimeout(room.turnTimer);
-      room.turnTimer = null;
-    }
-
-    const duration = TURN_DURATION_MS + extraDelayMs;
-    room.turnDurationMs = TURN_DURATION_MS;
-    room.turnEndsAt = Date.now() + duration;
-
-    room.turnTimer = setTimeout(() => {
-      handleTurnTimeout(room.roomId);
-    }, duration);
-  }
-
-  function handleTurnTimeout(roomId) {
-    const room = rooms.get(roomId);
-    if (!room || room.isFinished) return;
-
-    const activeId = room.turnPlayerId;
-    const player = room.players[activeId];
-    const opponentId = Object.keys(room.players).find((id) => id !== activeId);
-    const opponent = room.players[opponentId];
-    if (!player || !opponent) return;
-
-    let discardedCard = null;
-    if (player.heldCard) {
-      discardedCard = player.heldCard;
-      if (discardedCard.type === 'NUMBER') {
-        room.discardPile.push(discardedCard);
-      } else {
-        room.deck.push(discardedCard);
-        shuffleArray(room.deck);
-      }
-      player.heldCard = null;
-    }
-
-    player.pendingFlipCount = 0;
-    player.specialFromHeld = false;
-    player.placedThisTurn = false;
-    player.consecutiveHits = 0;
-    room.turnPlayerId = opponentId;
-
-    console.log(`[⏰ SÜRE DOLDU] ${player.name} 15 sn içinde oynamadı -> Sıra ${opponent.name}'e geçti.`);
-
-    scheduleTurnTimer(room, 0);
-    broadcastRoomState(room, {
-      kind: discardedCard && discardedCard.type === 'NUMBER'
-        ? 'CARD_DISCARDED'
-        : 'TURN_TIMEOUT',
-      actorId: activeId,
-      card: discardedCard,
-      nextTurnPlayerId: opponentId,
     });
   }
+  const profile = {
+    uid,
+    docId: playerDoc.id,
+    username: raw.username || 'Player',
+    avatar: typeof raw.avatar === 'string' && raw.avatar.trim()
+      ? raw.avatar.trim()
+      : null,
+    profileFrame: PROFILE_FRAME_IDS.has(raw.profileFrame)
+      ? raw.profileFrame
+      : 'default',
+    coin: typeof raw.coin === 'number' ? raw.coin : 1000,
+    diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
+    winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
+    totalWins: typeof raw.totalWins === 'number' ? raw.totalWins : 0,
+    totalMatches: typeof raw.totalMatches === 'number' ? raw.totalMatches : 0,
+    totalLosses: typeof raw.totalLosses === 'number' ? raw.totalLosses : 0,
+    totalGamesStarted: typeof raw.totalGamesStarted === 'number' ? raw.totalGamesStarted : 0,
+    totalGamesCompleted: typeof raw.totalGamesCompleted === 'number' ? raw.totalGamesCompleted : 0,
+    playerSkillRating: typeof raw.playerSkillRating === 'number' ? raw.playerSkillRating : 1000,
+    consecutiveWins: typeof raw.consecutiveWins === 'number' ? raw.consecutiveWins : 0,
+    consecutiveLosses: typeof raw.consecutiveLosses === 'number' ? raw.consecutiveLosses : 0,
+    recentResults: Array.isArray(raw.recentResults) ? raw.recentResults.slice(-20) : [],
+    averageMatchDuration: typeof raw.averageMatchDuration === 'number' ? raw.averageMatchDuration : 0,
+    totalMatchDuration: typeof raw.totalMatchDuration === 'number' ? raw.totalMatchDuration : 0,
+    gamesAbandoned: typeof raw.gamesAbandoned === 'number' ? raw.gamesAbandoned : 0,
+    leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
+    leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
+    friends: Array.isArray(raw.friends) ? raw.friends : [],
+  };
 
-  function broadcastRoomState(room, eventMeta = null) {
-    if (!room || room.isFinished) return;
+  const updates = {};
 
-    const now = Date.now();
-    const remainingMs = Math.max(0, room.endsAt - now);
-    const turnRemainingMs = Math.max(0, (room.turnEndsAt || now) - now);
-    const playerIds = Object.keys(room.players);
+  if (profile.leagueWeekKey !== currentWeek) {
+    const currentIdx = getLeagueIndex(profile.leagueTier);
+    const currentCfg = LEAGUES[currentIdx];
 
-    playerIds.forEach((pid) => {
-      const me = room.players[pid];
-      const oppId = playerIds.find((id) => id !== pid);
-      const opp = room.players[oppId];
-
-      const sanitizeSlots = (slots) =>
-        slots.map((s) => ({
-          slotIndex: s.slotIndex,
-          revealed: s.revealed,
-          card: s.revealed ? s.card : null,
-        }));
-
-      safeSend(me.ws, {
-        type: 'GAME_STATE_UPDATE',
-        roomId: room.roomId,
-        isYourTurn: room.turnPlayerId === pid,
-        remainingMs,
-        turnRemainingMs,
-        turnDurationMs: room.turnDurationMs || TURN_DURATION_MS,
-        deckCount: room.deck.length,
-        serverTime: now,
-        topDiscard: room.discardPile.length > 0
-          ? room.discardPile[room.discardPile.length - 1]
-          : null,
-        you: {
-          id: pid,
-          name: me.name,
-          avatar: me.avatar || null,
-          profileFrame: me.profileFrame || 'default',
-          heldCard: me.heldCard,
-          savedSpecialCards: me.savedSpecialCards || [],
-          pendingFlipCount: me.pendingFlipCount || 0,
-          mustDiscard: me.heldCard && me.heldCard.type === 'NUMBER'
-            ? !canPlaceCard(me, me.heldCard)
-            : false,
-          openCount: me.slots.filter((s) => s.revealed).length,
-          slots: sanitizeSlots(me.slots),
-        },
-        opponent: {
-          id: oppId,
-          name: opp.name,
-          avatar: opp.avatar || null,
-          profileFrame: opp.profileFrame || 'default',
-          heldCard: opp.heldCard,
-          savedSpecialCards: opp.savedSpecialCards || [],
-          pendingFlipCount: opp.pendingFlipCount || 0,
-          openCount: opp.slots.filter((s) => s.revealed).length,
-          slots: sanitizeSlots(opp.slots),
-        },
-        event: eventMeta,
-      });
-    });
+    if (profile.coin >= currentCfg.targetCoins && currentIdx < LEAGUES.length - 1) {
+      profile.leagueTier = LEAGUES[currentIdx + 1].id;
+      console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
+    }
+    profile.leagueWeekKey = currentWeek;
+    updates.leagueTier = profile.leagueTier;
+    updates.leagueWeekKey = currentWeek;
   }
 
-  async function handleSendEmoji(ws, data) {
-    const room = rooms.get(ws.roomId);
-    const player = room?.players[ws.id];
-    if (!ws.uid || !room || room.isFinished || !player || player.uid !== ws.uid) {
-      safeSend(ws, {
-        type: 'EMOJI_SEND_FAILED',
-        code: 'MATCH_NOT_AVAILABLE',
+  if (Object.keys(updates).length > 0) {
+    await userRef.set(updates, { merge: true });
+  }
+
+  profile.leagueIndex = getLeagueIndex(profile.leagueTier);
+  return profile;
+}
+
+async function settleMatch(room, winnerId, reason) {
+  const playerIds = Object.keys(room.players);
+  const entries = playerIds.map((id) => {
+    const player = room.players[id];
+    const opponentId = playerIds.find((otherId) => otherId !== id);
+    const result = winnerId ? (winnerId === id ? 'WIN' : 'LOSS') : 'DRAW';
+    return { id, player, opponent: room.players[opponentId], result };
+  });
+  if (winnerId && !room.players[winnerId]) throw new Error('INVALID_WINNER');
+  const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
+  const byUid = {};
+
+  if (!db) {
+    for (const entry of entries) {
+      const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
+      const beforeCoins = Number(profile.coin) || 0;
+      const isAbandoned = reason === 'OPPONENT_LEFT' && entry.result === 'LOSS';
+      const stats = intelligence.recordMatch(profile, {
+        result: entry.result,
+        durationSeconds,
+        opponentUid: entry.opponent.uid,
+        opponentRating: entry.opponent.playerSkillRating,
+        abandoned: isAbandoned,
       });
-      return;
+      const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
+      const { currentCoins } = coinOutcome;
+      Object.assign(profile, stats, { coin: currentCoins });
+      memoryUserStore.set(entry.player.uid, profile);
+      byUid[entry.player.uid] = {
+        currentCoins,
+        ...coinOutcome,
+        completedThreeStreak: false,
+        ...stats,
+      };
     }
+    return byUid;
+  }
 
-    if (typeof data.emoji !== 'string' || !GAME_EMOJIS.has(data.emoji)) {
-      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'INVALID_EMOJI' });
-      return;
-    }
+  const ledgerRef = db.collection('matchResults').doc(room.roomId);
+  return db.runTransaction(async (tx) => {
+    const ledger = await tx.get(ledgerRef);
+    const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
+    if (ledger.exists && cachedEconomy) return cachedEconomy;
 
-    if (player.emojiSendInFlight) {
-      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'SEND_IN_PROGRESS' });
-      return;
+    const indexRefs = entries.map(({ player }) =>
+      db.collection('_player_index').doc(player.uid),
+    );
+    const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
+    const refs = entries.map(({ player }, index) => {
+      const playerId = indexSnapshots[index].data()?.playerId || player.docId;
+      return db.collection('users').doc(playerId);
+    });
+    const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
+    const profiles = snapshots.map((snap, index) => {
+      if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
+        throw new Error('PLAYER_PROFILE_NOT_FOUND');
+      }
+      return snap.data();
+    });
+    const updated = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const { player, opponent, result } = entries[i];
+      const data = profiles[i];
+      const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
+      const beforeCoins = Math.max(0, Number(data.coin) || 0);
+      const oldStreak = Math.max(0, Number(data.winStreak) || 0);
+      const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
+      const coinOutcome = economy.coinsForResult(result, beforeCoins);
+      const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
+      const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
+      const newRank = calculateBracketRank(currentCoins, leagueCfg);
+      const isAbandoned = reason === 'OPPONENT_LEFT' && result === 'LOSS';
+      const stats = intelligence.recordMatch(data, {
+        result,
+        durationSeconds,
+        opponentUid: opponent.uid,
+        opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
+        abandoned: isAbandoned,
+      });
+      stats.winStreak = nextStreak;
+      const payload = {
+        ...stats,
+        coin: currentCoins,
+        leagueTier: data.leagueTier || 'BRONZE',
+        lastMatchAt: ServerTimestamp(),
+        lastMatchResult: result,
+      };
+      if (isAbandoned) {
+        payload.adCooldownUntil = TimestampFromMillis(
+          Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
+        );
+      }
+      tx.set(refs[i], payload, { merge: true });
+      const adDecision = intelligence.canShowInterstitial({
+        ...data,
+        consecutiveLosses: stats.consecutiveLosses,
+        adCooldownUntil: isAbandoned
+          ? Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000
+          : data.adCooldownUntil,
+      }, { matchFinished: true, config: AD_POLICY_CONFIG });
+      updated.push({
+        uid: player.uid,
+        economy: {
+          settlementConfirmed: true,
+          username: player.name,
+          leagueTier: payload.leagueTier,
+          leagueName: leagueCfg.name,
+          leagueTargetCoins: leagueCfg.targetCoins,
+          preMatchCoins: beforeCoins,
+          currentCoins,
+          netGoldDelta,
+          goldEarned,
+          goldLost,
+          completedThreeStreak: false,
+          winStreak: nextStreak,
+          playerSkillRating: stats.playerSkillRating,
+          interstitialEligible: adDecision.allowed,
+          oldRank,
+          newRank,
+          rankDelta: oldRank - newRank,
+        },
+      });
     }
+    for (const item of updated) byUid[item.uid] = item.economy;
+    tx.set(ledgerRef, {
+      roomId: room.roomId,
+      matchSource: room.matchSource || 'matchmaking',
+      gameMode: room.gameMode || 'classic',
+      privateRoomId: room.privateRoomId || null,
+      reason,
+      startedAt: TimestampFromMillis(room.startedAt),
+      durationSeconds,
+      settledAt: ServerTimestamp(),
+      economyByUid: byUid,
+    });
+    return byUid;
+  });
+}
+
+async function unchangedMatchEconomy(room) {
+  const result = {};
+  for (const player of Object.values(room.players)) {
+    let currentCoins = Number(player.startingCoins) || 0;
+    if (db && player.uid) {
+      try {
+        const profile = await loadPlayerProfile(player.uid);
+        currentCoins = Number(profile.coin) || 0;
+      } catch (error) {
+        console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
+      }
+    } else if (!db && player.uid) {
+      currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
+    }
+    result[player.uid] = {
+      settlementConfirmed: true,
+      currentCoins,
+      netGoldDelta: 0,
+      goldEarned: 0,
+      goldLost: 0,
+      winStreak: Number(player.careerWinStreak) || 0,
+      completedThreeStreak: false,
+      leagueTier: player.leagueTier || 'BRONZE',
+      playerSkillRating: Number(player.playerSkillRating) || 1000,
+      voided: true,
+    };
+  }
+  return result;
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/' || req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+const wss = new WebSocket.Server({ server, maxPayload: 16 * 1024 });
+
+let matchmakingQueue = [];
+const rooms = new Map();
+const privateRooms = new Map();
+const privateInvites = new Map();
+const memoryFriendRequests = new Map();
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
+});
+
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function createFullDeck(rules = null) {
+  const deck = [];
+  for (let copy = 0; copy < 2; copy++) {
+    for (const color of CARD_COLORS) {
+      for (let value = 0; value <= 9; value++) {
+        deck.push({ type: 'NUMBER', value, color });
+      }
+    }
+  }
+  for (const color of CARD_COLORS) {
+    if (!rules || rules.plusOneEnabled !== false) {
+      deck.push({ type: 'PLUS_ONE', value: 1, color });
+    }
+    if (!rules || rules.plusTwoEnabled !== false) {
+      deck.push({ type: 'PLUS_TWO', value: 2, color });
+    }
+  }
+  return shuffleArray(deck);
+}
+
+function isSpecialCard(card) {
+  return card && (card.type === 'PLUS_ONE' || card.type === 'PLUS_TWO');
+}
+
+function ensureDeckHasCards(room) {
+  if (room.deck.length > 0) return;
+
+  if (room.discardPile.length > 1) {
+    const topCard = room.discardPile.pop();
+    room.deck = shuffleArray([...room.discardPile]);
+    room.discardPile = [topCard];
+    console.log(`[♻️] Oda ${room.roomId}: Iskarta karıştırıldı, yeni deste: ${room.deck.length} kart`);
+  } else {
+    room.deck = createFullDeck(room.rules);
+    console.log(`[♻️] Oda ${room.roomId}: Yeni deste açıldı`);
+  }
+}
+
+function drawRandomCard(room) {
+  ensureDeckHasCards(room);
+  return room.deck.pop();
+}
+
+function createInitialSlots(deck) {
+  const slots = [];
+  for (let i = 1; i <= SLOT_COUNT; i++) {
+    const idx = deck.findIndex((c) => c.type === 'NUMBER');
+    let card;
+    if (idx !== -1) {
+      [card] = deck.splice(idx, 1);
+    } else {
+      card = { type: 'NUMBER', value: Math.floor(Math.random() * 10), color: 'RED' };
+    }
+    slots.push({
+      slotIndex: i,
+      card,
+      revealed: false,
+    });
+  }
+  return slots;
+}
+
+function safeSend(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function cleanName(raw) {
+  const name = typeof raw === 'string' ? raw.trim() : '';
+  if (!name) return 'Oyuncu';
+  return name.slice(0, MAX_NAME_LENGTH);
+}
+
+function normalizeUsername(raw) {
+  return cleanName(raw).toLocaleLowerCase('tr-TR');
+}
+
+function canPlaceCard(playerState, card) {
+  if (!card || card.type !== 'NUMBER') return false;
+  const val = card.value;
+  if (val < 1 || val > SLOT_COUNT) return false;
+  const targetSlot = playerState.slots[val - 1];
+  return Boolean(targetSlot && !targetSlot.revealed);
+}
+
+function scheduleTurnTimer(room, extraDelayMs = 0) {
+  if (!room || room.isFinished) return;
+  if (room.turnTimer) {
+    clearTimeout(room.turnTimer);
+    room.turnTimer = null;
+  }
+
+  const duration = TURN_DURATION_MS + extraDelayMs;
+  room.turnDurationMs = TURN_DURATION_MS;
+  room.turnEndsAt = Date.now() + duration;
+
+  room.turnTimer = setTimeout(() => {
+    handleTurnTimeout(room.roomId);
+  }, duration);
+}
+
+function handleTurnTimeout(roomId) {
+  const room = rooms.get(roomId);
+  if (!room || room.isFinished) return;
+
+  const activeId = room.turnPlayerId;
+  const player = room.players[activeId];
+  const opponentId = Object.keys(room.players).find((id) => id !== activeId);
+  const opponent = room.players[opponentId];
+  if (!player || !opponent) return;
+
+  let discardedCard = null;
+  if (player.heldCard) {
+    discardedCard = player.heldCard;
+    if (discardedCard.type === 'NUMBER') {
+      room.discardPile.push(discardedCard);
+    } else {
+      room.deck.push(discardedCard);
+      shuffleArray(room.deck);
+    }
+    player.heldCard = null;
+  }
+
+  player.pendingFlipCount = 0;
+  player.specialFromHeld = false;
+  player.placedThisTurn = false;
+  player.consecutiveHits = 0;
+  room.turnPlayerId = opponentId;
+
+  console.log(`[⏰ SÜRE DOLDU] ${player.name} 15 sn içinde oynamadı -> Sıra ${opponent.name}'e geçti.`);
+
+  scheduleTurnTimer(room, 0);
+  broadcastRoomState(room, {
+    kind: discardedCard && discardedCard.type === 'NUMBER'
+      ? 'CARD_DISCARDED'
+      : 'TURN_TIMEOUT',
+    actorId: activeId,
+    card: discardedCard,
+    nextTurnPlayerId: opponentId,
+  });
+}
+
+function broadcastRoomState(room, eventMeta = null) {
+  if (!room || room.isFinished) return;
+
+  const now = Date.now();
+  const remainingMs = Math.max(0, room.endsAt - now);
+  const turnRemainingMs = Math.max(0, (room.turnEndsAt || now) - now);
+  const playerIds = Object.keys(room.players);
+
+  playerIds.forEach((pid) => {
+    const me = room.players[pid];
+    const oppId = playerIds.find((id) => id !== pid);
+    const opp = room.players[oppId];
+
+    const sanitizeSlots = (slots) =>
+      slots.map((s) => ({
+        slotIndex: s.slotIndex,
+        revealed: s.revealed,
+        card: s.revealed ? s.card : null,
+      }));
+
+    safeSend(me.ws, {
+      type: 'GAME_STATE_UPDATE',
+      roomId: room.roomId,
+      isYourTurn: room.turnPlayerId === pid,
+      remainingMs,
+      turnRemainingMs,
+      turnDurationMs: room.turnDurationMs || TURN_DURATION_MS,
+      deckCount: room.deck.length,
+      serverTime: now,
+      topDiscard: room.discardPile.length > 0
+        ? room.discardPile[room.discardPile.length - 1]
+        : null,
+      you: {
+        id: pid,
+        name: me.name,
+        avatar: me.avatar || null,
+        profileFrame: me.profileFrame || 'default',
+        heldCard: me.heldCard,
+        savedSpecialCards: me.savedSpecialCards || [],
+        pendingFlipCount: me.pendingFlipCount || 0,
+        mustDiscard: me.heldCard && me.heldCard.type === 'NUMBER'
+          ? !canPlaceCard(me, me.heldCard)
+          : false,
+        openCount: me.slots.filter((s) => s.revealed).length,
+        slots: sanitizeSlots(me.slots),
+      },
+      opponent: {
+        id: oppId,
+        name: opp.name,
+        avatar: opp.avatar || null,
+        profileFrame: opp.profileFrame || 'default',
+        heldCard: opp.heldCard,
+        savedSpecialCards: opp.savedSpecialCards || [],
+        pendingFlipCount: opp.pendingFlipCount || 0,
+        openCount: opp.slots.filter((s) => s.revealed).length,
+        slots: sanitizeSlots(opp.slots),
+      },
+      event: eventMeta,
+    });
+  });
+}
+
+async function handleSendEmoji(ws, data) {
+  const room = rooms.get(ws.roomId);
+  const player = room?.players[ws.id];
+  if (!ws.uid || !room || room.isFinished || !player || player.uid !== ws.uid) {
+    safeSend(ws, {
+      type: 'EMOJI_SEND_FAILED',
+      code: 'MATCH_NOT_AVAILABLE',
+    });
+    return;
+  }
+
+  if (typeof data.emoji !== 'string' || !GAME_EMOJIS.has(data.emoji)) {
+    safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'INVALID_EMOJI' });
+    return;
+  }
+
+  if (player.emojiSendInFlight) {
+    safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'SEND_IN_PROGRESS' });
+    return;
+  }
+
+  player.emojiSendInFlight = true;
+  try {
+    let remainingCoins;
+
     if (!db) {
-      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code: 'ECONOMY_UNAVAILABLE' });
-      return;
-    }
+      const memProfile = memoryUserStore.get(ws.uid) || { coin: 1000 };
+      remainingCoins = economy.coinsAfterEmoji(memProfile.coin);
+      memProfile.coin = remainingCoins;
+      memoryUserStore.set(ws.uid, memProfile);
+    } else {
+      let playerDocId = player.docId;
+      if (!playerDocId) {
+        const loaded = await loadPlayerProfile(ws.uid);
+        playerDocId = loaded.docId;
+        player.docId = playerDocId;
+      }
 
-    player.emojiSendInFlight = true;
-    try {
-      const remainingCoins = await db.runTransaction(async (tx) => {
+      remainingCoins = await db.runTransaction(async (tx) => {
         const indexRef = db.collection('_player_index').doc(ws.uid);
         const indexSnap = await tx.get(indexRef);
-        const playerDocId = indexSnap.data()?.playerId || player.docId;
-        if (typeof playerDocId !== 'string' || !playerDocId) {
+        const resolvedDocId = indexSnap.data()?.playerId || playerDocId;
+        if (typeof resolvedDocId !== 'string' || !resolvedDocId) {
           throw new Error('PLAYER_PROFILE_NOT_FOUND');
         }
 
-        const playerRef = db.collection('users').doc(playerDocId);
+        const playerRef = db.collection('users').doc(resolvedDocId);
         const playerSnap = await tx.get(playerRef);
         const profile = playerSnap.data();
         if (!playerSnap.exists || profile?.uid !== ws.uid) {
@@ -711,1735 +721,1740 @@
         tx.update(playerRef, { coin: nextCoins });
         return nextCoins;
       });
-
-      safeSend(ws, { type: 'EMOJI_SENT', remainingCoins });
-      broadcastRoomState(room, {
-        kind: 'PLAYER_EMOJI',
-        actorId: ws.id,
-        emoji: data.emoji,
-      });
-    } catch (error) {
-      const code = error.message === 'INSUFFICIENT_COINS'
-        ? 'INSUFFICIENT_COINS'
-        : error.message === 'PLAYER_PROFILE_NOT_FOUND'
-          ? 'PLAYER_PROFILE_NOT_FOUND'
-          : 'EMOJI_SEND_FAILED';
-      console.warn(`[EMOJI] Gönderilemedi (${code}): ${error.message}`);
-      safeSend(ws, { type: 'EMOJI_SEND_FAILED', code });
-    } finally {
-      player.emojiSendInFlight = false;
     }
+
+    safeSend(ws, { type: 'EMOJI_SENT', remainingCoins });
+    broadcastRoomState(room, {
+      kind: 'PLAYER_EMOJI',
+      actorId: ws.id,
+      emoji: data.emoji,
+    });
+  } catch (error) {
+    const knownCodes = new Set([
+      'INSUFFICIENT_COINS',
+      'PLAYER_PROFILE_NOT_FOUND',
+      'INVALID_COIN_BALANCE',
+    ]);
+    const code = knownCodes.has(error.message)
+      ? error.message
+      : 'EMOJI_SEND_FAILED';
+    console.warn(`[EMOJI] Gönderilemedi (${code}): ${error.message}`);
+    safeSend(ws, { type: 'EMOJI_SEND_FAILED', code });
+  } finally {
+    player.emojiSendInFlight = false;
+  }
+}
+
+async function finishMatch(room, winnerId, reason) {
+  if (!room || room.isFinished) return;
+  room.isFinished = true;
+  room.finishReason = reason;
+
+  if (room.timer) {
+    clearTimeout(room.timer);
+    room.timer = null;
+  }
+  if (room.turnTimer) {
+    clearTimeout(room.turnTimer);
+    room.turnTimer = null;
   }
 
-  async function finishMatch(room, winnerId, reason) {
-    if (!room || room.isFinished) return;
-    room.isFinished = true;
-    room.finishReason = reason;
-
-    if (room.timer) {
-      clearTimeout(room.timer);
-      room.timer = null;
-    }
-    if (room.turnTimer) {
-      clearTimeout(room.turnTimer);
-      room.turnTimer = null;
-    }
-
-    const playerIds = Object.keys(room.players);
-    let economyByUid = {};
-    let friendsProgressByUid = {};
-    let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
-    if (room.matchSource === 'friends') {
-      economyByUid = await unchangedMatchEconomy(room);
-      if (reason !== 'OPPONENT_LEFT') {
-        try {
-          friendsProgressByUid = await recordFriendsMatchProgress(room);
-        } catch (error) {
-          console.error(`[!] Arkadaş maç ilerlemesi kaydedilemedi (${room.roomId}): ${error.message}`);
-          friendsProgressByUid = {};
-        }
-      }
-    } else if (reason === 'OPPONENT_LEFT') {
-      economyByUid = await unchangedMatchEconomy(room);
-    } else {
+  const playerIds = Object.keys(room.players);
+  let economyByUid = {};
+  let friendsProgressByUid = {};
+  let effectiveWinnerId = reason === 'OPPONENT_LEFT' ? null : winnerId;
+  if (room.matchSource === 'friends') {
+    economyByUid = await unchangedMatchEconomy(room);
+    if (reason !== 'OPPONENT_LEFT') {
       try {
-        economyByUid = await settleMatch(room, effectiveWinnerId, reason);
-      } catch (err) {
-        console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
-        try {
-          const saved = db
-            ? await db.collection('matchResults').doc(room.roomId).get()
-            : null;
-          if (saved?.exists && saved.data()?.economyByUid) {
-            economyByUid = saved.data().economyByUid;
-          } else {
-            effectiveWinnerId = null;
-            economyByUid = await unchangedMatchEconomy(room);
-          }
-        } catch (recoveryError) {
-          console.error(`[!] Maç sonucu okunamadı (${room.roomId}):`, recoveryError.message);
+        friendsProgressByUid = await recordFriendsMatchProgress(room);
+      } catch (error) {
+        console.error(`[!] Arkadaş maç ilerlemesi kaydedilemedi (${room.roomId}): ${error.message}`);
+        friendsProgressByUid = {};
+      }
+    }
+  } else if (reason === 'OPPONENT_LEFT') {
+    economyByUid = await unchangedMatchEconomy(room);
+  } else {
+    try {
+      economyByUid = await settleMatch(room, effectiveWinnerId, reason);
+    } catch (err) {
+      console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
+      try {
+        const saved = db
+          ? await db.collection('matchResults').doc(room.roomId).get()
+          : null;
+        if (saved?.exists && saved.data()?.economyByUid) {
+          economyByUid = saved.data().economyByUid;
+        } else {
           effectiveWinnerId = null;
           economyByUid = await unchangedMatchEconomy(room);
         }
+      } catch (recoveryError) {
+        console.error(`[!] Maç sonucu okunamadı (${room.roomId}):`, recoveryError.message);
+        effectiveWinnerId = null;
+        economyByUid = await unchangedMatchEconomy(room);
       }
-    }
-
-    for (const pid of playerIds) {
-      const me = room.players[pid];
-      const oppId = playerIds.find((id) => id !== pid);
-      const opp = room.players[oppId];
-
-      const myOpen = me.slots.filter((s) => s.revealed).length;
-      const oppOpen = opp.slots.filter((s) => s.revealed).length;
-
-      let result = 'DRAW';
-      if (effectiveWinnerId) {
-        result = effectiveWinnerId === pid ? 'WIN' : 'LOSE';
-      }
-
-      const economySummary = economyByUid[me.uid] || null;
-
-      safeSend(me.ws, {
-        type: 'GAME_OVER',
-        roomId: room.roomId,
-        matchSource: room.matchSource || 'matchmaking',
-        gameMode: room.gameMode || 'classic',
-        result,
-        reason,
-        yourOpenCount: myOpen,
-        opponentOpenCount: oppOpen,
-        yourSlots: me.slots,
-        opponentSlots: opp.slots,
-        economy: economySummary,
-        friendsProgress: friendsProgressByUid[me.uid] || null,
-        leagues: LEAGUES,
-      });
-
-      if (me.ws) {
-        me.ws.roomId = null;
-      }
-    }
-
-    rooms.delete(room.roomId);
-    console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
-
-    if (room.matchSource === 'friends' && reason !== 'OPPONENT_LEFT') {
-      startNextFriendsLevel(room, friendsProgressByUid);
     }
   }
 
-  function startNextFriendsLevel(room, progressByUid) {
-    const players = Object.values(room.players);
-    const levelsByUid = getNextFriendsLevels(
-      progressByUid,
-      players.map((player) => ({ uid: player.uid })),
-    );
-    if (
-      !levelsByUid ||
-      players.some((player) => player.ws?.readyState !== WebSocket.OPEN)
-    ) {
+  for (const pid of playerIds) {
+    const me = room.players[pid];
+    const oppId = playerIds.find((id) => id !== pid);
+    const opp = room.players[oppId];
+
+    const myOpen = me.slots.filter((s) => s.revealed).length;
+    const oppOpen = opp.slots.filter((s) => s.revealed).length;
+
+    let result = 'DRAW';
+    if (effectiveWinnerId) {
+      result = effectiveWinnerId === pid ? 'WIN' : 'LOSE';
+    }
+
+    const economySummary = economyByUid[me.uid] || null;
+
+    safeSend(me.ws, {
+      type: 'GAME_OVER',
+      roomId: room.roomId,
+      matchSource: room.matchSource || 'matchmaking',
+      gameMode: room.gameMode || 'classic',
+      result,
+      reason,
+      yourOpenCount: myOpen,
+      opponentOpenCount: oppOpen,
+      yourSlots: me.slots,
+      opponentSlots: opp.slots,
+      economy: economySummary,
+      friendsProgress: friendsProgressByUid[me.uid] || null,
+      leagues: LEAGUES,
+    });
+
+    if (me.ws) {
+      me.ws.roomId = null;
+    }
+  }
+
+  rooms.delete(room.roomId);
+  console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
+
+  if (room.matchSource === 'friends' && reason !== 'OPPONENT_LEFT') {
+    startNextFriendsLevel(room, friendsProgressByUid);
+  }
+}
+
+function startNextFriendsLevel(room, progressByUid) {
+  const players = Object.values(room.players);
+  const levelsByUid = getNextFriendsLevels(
+    progressByUid,
+    players.map((player) => ({ uid: player.uid })),
+  );
+  if (
+    !levelsByUid ||
+    players.some((player) => player.ws?.readyState !== WebSocket.OPEN)
+  ) {
+    return;
+  }
+
+  const [first, second] = players;
+  const toMatchPlayer = (player) => ({
+    ws: player.ws,
+    playerName: player.name,
+    profile: {
+      uid: player.uid,
+      docId: player.docId,
+      username: player.name,
+      avatar: player.avatar,
+      profileFrame: player.profileFrame,
+      coin: player.startingCoins,
+      winStreak: player.careerWinStreak,
+      leagueTier: player.leagueTier,
+      playerSkillRating: player.playerSkillRating,
+    },
+  });
+  const nextRoom = createMatchRoom(
+    toMatchPlayer(first),
+    toMatchPlayer(second),
+    {
+      duration: room.duration,
+      rules: room.rules,
+      friendsLevelByUid: levelsByUid,
+      isFriendsContinuation: true,
+    },
+  );
+
+  for (const player of [first, second]) {
+    const opponent = player === first ? second : first;
+    safeSend(player.ws, {
+      ...buildMatchFoundPayload(player.ws, opponent.ws, nextRoom),
+      type: 'private_room:started',
+      isFriendsContinuation: true,
+      friendsLevel: levelsByUid[player.uid],
+      friendsProgress: progressByUid[player.uid],
+    });
+  }
+}
+
+wss.on('connection', (ws) => {
+  ws.id = randomUUID();
+  ws.roomId = null;
+  ws.isAlive = true;
+
+  console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  ws.on('message', (rawMessage) => {
+    let data;
+    try {
+      data = JSON.parse(rawMessage.toString());
+    } catch (e) {
       return;
     }
 
-    const [first, second] = players;
-    const toMatchPlayer = (player) => ({
-      ws: player.ws,
-      playerName: player.name,
-      profile: {
-        uid: player.uid,
-        docId: player.docId,
-        username: player.name,
-        avatar: player.avatar,
-        profileFrame: player.profileFrame,
-        coin: player.startingCoins,
-        winStreak: player.careerWinStreak,
-        leagueTier: player.leagueTier,
-        playerSkillRating: player.playerSkillRating,
-      },
-    });
-    const nextRoom = createMatchRoom(
-      toMatchPlayer(first),
-      toMatchPlayer(second),
-      {
-        duration: room.duration,
-        rules: room.rules,
-        friendsLevelByUid: levelsByUid,
-        isFriendsContinuation: true,
-      },
-    );
+    if (!data || typeof data !== 'object') return;
 
-    for (const player of [first, second]) {
-      const opponent = player === first ? second : first;
-      safeSend(player.ws, {
-        ...buildMatchFoundPayload(player.ws, opponent.ws, nextRoom),
-        type: 'private_room:started',
-        isFriendsContinuation: true,
-        friendsLevel: levelsByUid[player.uid],
-        friendsProgress: progressByUid[player.uid],
-      });
-    }
-  }
+    switch (data.type) {
+      case 'AUTHENTICATE':
+        handleSocketAuthentication(ws, data);
+        break;
 
-  wss.on('connection', (ws) => {
-    ws.id = randomUUID();
-    ws.roomId = null;
-    ws.isAlive = true;
+      case 'private_room:create':
+        handlePrivateRoomCreate(ws, data);
+        break;
 
-    console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
+      case 'private_room:join':
+        handlePrivateRoomJoin(ws, data);
+        break;
 
-    ws.on('pong', () => {
-      ws.isAlive = true;
-    });
+      case 'private_room:start':
+        handlePrivateRoomStart(ws, data);
+        break;
 
-    ws.on('message', (rawMessage) => {
-      let data;
-      try {
-        data = JSON.parse(rawMessage.toString());
-      } catch (e) {
-        return;
+      case 'private_room:invite':
+        handlePrivateRoomInvite(ws, data);
+        break;
+
+      case 'private_room:accept_invite':
+        handlePrivateRoomAcceptInvite(ws, data);
+        break;
+
+      case 'private_room:decline_invite':
+        handlePrivateRoomDeclineInvite(ws, data);
+        break;
+
+      case 'private_room:cancel':
+      case 'private_room:leave':
+        handlePrivateRoomLeave(ws, data);
+        break;
+
+      case 'friend_request:send':
+        handleFriendRequestSend(ws, data);
+        break;
+
+      case 'friend_request:accept':
+        handleFriendRequestAccept(ws, data);
+        break;
+
+      case 'friend_request:decline':
+        handleFriendRequestDecline(ws, data);
+        break;
+
+      case 'FIND_MATCH':
+        handleFindMatch(ws, data);
+        break;
+
+      case 'CANCEL_MATCH':
+        removeFromQueue(ws);
+        safeSend(ws, { type: 'CANCELLED' });
+        break;
+
+      case 'LEAVE_ROOM':
+        handleDisconnectInRoom(ws);
+        break;
+
+      case 'GAME_ACTION':
+        handleGameAction(ws, data);
+        break;
+
+      case 'SEND_EMOJI':
+        handleSendEmoji(ws, data);
+        break;
+
+      case 'REQUEST_STATE': {
+        const room = rooms.get(ws.roomId);
+        if (room) broadcastRoomState(room, { kind: 'SYNC' });
+        break;
       }
 
-      if (!data || typeof data !== 'object') return;
-
-      switch (data.type) {
-        case 'AUTHENTICATE':
-          handleSocketAuthentication(ws, data);
-          break;
-
-        case 'private_room:create':
-          handlePrivateRoomCreate(ws, data);
-          break;
-
-        case 'private_room:join':
-          handlePrivateRoomJoin(ws, data);
-          break;
-
-        case 'private_room:start':
-          handlePrivateRoomStart(ws, data);
-          break;
-
-        case 'private_room:invite':
-          handlePrivateRoomInvite(ws, data);
-          break;
-
-        case 'private_room:accept_invite':
-          handlePrivateRoomAcceptInvite(ws, data);
-          break;
-
-        case 'private_room:decline_invite':
-          handlePrivateRoomDeclineInvite(ws, data);
-          break;
-
-        case 'private_room:cancel':
-        case 'private_room:leave':
-          handlePrivateRoomLeave(ws, data);
-          break;
-
-        case 'friend_request:send':
-          handleFriendRequestSend(ws, data);
-          break;
-
-        case 'friend_request:accept':
-          handleFriendRequestAccept(ws, data);
-          break;
-
-        case 'friend_request:decline':
-          handleFriendRequestDecline(ws, data);
-          break;
-
-        case 'FIND_MATCH':
-          handleFindMatch(ws, data);
-          break;
-
-        case 'CANCEL_MATCH':
-          removeFromQueue(ws);
-          safeSend(ws, { type: 'CANCELLED' });
-          break;
-
-        case 'LEAVE_ROOM':
-          handleDisconnectInRoom(ws);
-          break;
-
-        case 'GAME_ACTION':
-          handleGameAction(ws, data);
-          break;
-
-        case 'SEND_EMOJI':
-          handleSendEmoji(ws, data);
-          break;
-
-        case 'REQUEST_STATE': {
-          const room = rooms.get(ws.roomId);
-          if (room) broadcastRoomState(room, { kind: 'SYNC' });
+      case 'GET_PLAYER_PROFILE': {
+        if (!ws.uid) {
+          safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED' });
           break;
         }
-
-        case 'GET_PLAYER_PROFILE': {
-          if (!ws.uid) {
-            safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED' });
-            break;
-          }
-          loadPlayerProfile(ws.uid)
-            .then((profile) => {
-              const leagueCfg = getLeagueConfig(profile.leagueTier);
-              safeSend(ws, {
-                type: 'PLAYER_PROFILE',
-                profile,
-                league: leagueCfg,
-                rank: calculateBracketRank(profile.coin, leagueCfg),
-                leagues: LEAGUES,
-              });
-            })
-            .catch((err) => {
-              safeSend(ws, { type: 'ERROR', message: err.message });
+        loadPlayerProfile(ws.uid)
+          .then((profile) => {
+            const leagueCfg = getLeagueConfig(profile.leagueTier);
+            safeSend(ws, {
+              type: 'PLAYER_PROFILE',
+              profile,
+              league: leagueCfg,
+              rank: calculateBracketRank(profile.coin, leagueCfg),
+              leagues: LEAGUES,
             });
-          break;
-        }
+          })
+          .catch((err) => {
+            safeSend(ws, { type: 'ERROR', message: err.message });
+          });
+        break;
       }
-    });
-
-    ws.on('close', () => {
-      console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
-      removeFromQueue(ws);
-      handlePrivateRoomLeave(ws);
-      handleDisconnectInRoom(ws);
-    });
-
-    ws.on('error', (err) => {
-      console.error(`[!] Soket hatası (${ws.id}): ${err.message}`);
-    });
+    }
   });
 
-  const heartbeat = setInterval(() => {
-    wss.clients.forEach((ws) => {
-      if (!ws.isAlive) {
-        ws.terminate();
-        return;
-      }
-      ws.isAlive = false;
-      ws.ping();
-    });
-  }, HEARTBEAT_INTERVAL_MS);
+  ws.on('close', () => {
+    console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
+    removeFromQueue(ws);
+    handlePrivateRoomLeave(ws);
+    handleDisconnectInRoom(ws);
+  });
 
-  wss.on('close', () => clearInterval(heartbeat));
+  ws.on('error', (err) => {
+    console.error(`[!] Soket hatası (${ws.id}): ${err.message}`);
+  });
+});
 
-  async function verifyClientAuth(request) {
-    const fallbackUid = typeof request?.uid === 'string' && request.uid.trim()
-      ? request.uid.trim()
-      : null;
-
-    if (typeof request?.idToken === 'string' && request.idToken.trim()) {
-      if (!authReady || !firebaseAuth) {
-        console.warn('[AUTH UYARI] Firebase Auth hazır değil, UID fallback kullanılıyor.');
-        if (fallbackUid) return fallbackUid;
-        throw new Error('AUTH_UNAVAILABLE');
-      }
-      try {
-        const decoded = await firebaseAuth.verifyIdToken(request.idToken);
-        if (fallbackUid && fallbackUid !== decoded.uid) {
-          throw new Error('UID_MISMATCH');
-        }
-        return decoded.uid;
-      } catch (verifyErr) {
-        console.error(`[AUTH HATA] verifyIdToken reddedildi: ${verifyErr.code || ''} - ${verifyErr.message}`);
-        if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
-          console.warn(`[AUTH FALLBACK] Geçerli UID ile devam ediliyor: ${fallbackUid}`);
-          return fallbackUid;
-        }
-        throw verifyErr;
-      }
+const heartbeat = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (!ws.isAlive) {
+      ws.terminate();
+      return;
     }
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, HEARTBEAT_INTERVAL_MS);
 
-    if (fallbackUid) {
-      return fallbackUid;
+wss.on('close', () => clearInterval(heartbeat));
+
+async function verifyClientAuth(request) {
+  const fallbackUid = typeof request?.uid === 'string' && request.uid.trim()
+    ? request.uid.trim()
+    : null;
+
+  if (typeof request?.idToken === 'string' && request.idToken.trim()) {
+    if (!authReady || !firebaseAuth) {
+      console.warn('[AUTH UYARI] Firebase Auth hazır değil, UID fallback kullanılıyor.');
+      if (fallbackUid) return fallbackUid;
+      throw new Error('AUTH_UNAVAILABLE');
     }
-
-    throw new Error('AUTH_REQUIRED');
-  }
-
-  async function handleSocketAuthentication(ws, request) {
     try {
-      const uid = await verifyClientAuth(request);
-      ws.uid = uid;
-      safeSend(ws, { type: 'AUTHENTICATED', uid });
-      notifyPendingFriendRequests(ws).catch((err) => {
-        console.warn(`[FRIEND REQUEST] Bekleyen istekler gönderilemedi (${uid}): ${err.message}`);
-      });
-    } catch (err) {
-      console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
-      safeSend(ws, {
-        type: 'ERROR',
-        code: 'AUTH_REQUIRED',
-        message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
-      });
+      const decoded = await firebaseAuth.verifyIdToken(request.idToken);
+      if (fallbackUid && fallbackUid !== decoded.uid) {
+        throw new Error('UID_MISMATCH');
+      }
+      return decoded.uid;
+    } catch (verifyErr) {
+      console.error(`[AUTH HATA] verifyIdToken reddedildi: ${verifyErr.code || ''} - ${verifyErr.message}`);
+      if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
+        console.warn(`[AUTH FALLBACK] Geçerli UID ile devam ediliyor: ${fallbackUid}`);
+        return fallbackUid;
+      }
+      throw verifyErr;
     }
   }
 
-  function privateRoomError(ws, code, message) {
-    safeSend(ws, { type: 'private_room:error', code, message });
+  if (fallbackUid) {
+    return fallbackUid;
   }
 
-  function uidIsAlreadyPlaying(uid) {
-    return [...rooms.values()].some((room) =>
-      !room.isFinished &&
-      Object.values(room.players).some((player) => player.uid === uid),
-    );
-  }
+  throw new Error('AUTH_REQUIRED');
+}
 
-  async function resolveUsername(username) {
-    const clean = typeof username === 'string' ? username.trim() : '';
-    if (!clean) return null;
-    if (!db) {
-      for (const [uid, profile] of memoryUserStore.entries()) {
-        if (String(profile.username || '').toLowerCase() === clean.toLowerCase()) {
-          return { uid, profile: { ...profile, uid } };
-        }
+async function handleSocketAuthentication(ws, request) {
+  try {
+    const uid = await verifyClientAuth(request);
+    ws.uid = uid;
+    safeSend(ws, { type: 'AUTHENTICATED', uid });
+    notifyPendingFriendRequests(ws).catch((err) => {
+      console.warn(`[FRIEND REQUEST] Bekleyen istekler gönderilemedi (${uid}): ${err.message}`);
+    });
+  } catch (err) {
+    console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
+    safeSend(ws, {
+      type: 'ERROR',
+      code: 'AUTH_REQUIRED',
+      message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
+    });
+  }
+}
+
+function privateRoomError(ws, code, message) {
+  safeSend(ws, { type: 'private_room:error', code, message });
+}
+
+function uidIsAlreadyPlaying(uid) {
+  return [...rooms.values()].some((room) =>
+    !room.isFinished &&
+    Object.values(room.players).some((player) => player.uid === uid),
+  );
+}
+
+async function resolveUsername(username) {
+  const clean = typeof username === 'string' ? username.trim() : '';
+  if (!clean) return null;
+  if (!db) {
+    for (const [uid, profile] of memoryUserStore.entries()) {
+      if (String(profile.username || '').toLowerCase() === clean.toLowerCase()) {
+        return { uid, profile: { ...profile, uid } };
       }
-      return null;
-    }
-    const normalized = normalizeUsername(clean);
-    const normalizedSnap = await db.collection('_username_index').doc(normalized).get();
-    if (normalizedSnap.exists) {
-      const uid = normalizedSnap.data()?.uid;
-      if (uid) {
-        const profile = await loadPlayerProfile(uid);
-        return { uid, profile };
-      }
-    }
-    const indexSnap = await db.collection('_username_index').doc(clean).get();
-    if (indexSnap.exists) {
-      const uid = indexSnap.data()?.uid;
-      if (uid) {
-        const profile = await loadPlayerProfile(uid);
-        return { uid, profile };
-      }
-    }
-    const direct = await db.collection('users').doc(clean).get();
-    if (direct.exists) {
-      const data = direct.data();
-      if (data?.uid) return { uid: data.uid, profile: await loadPlayerProfile(data.uid) };
     }
     return null;
   }
-
-  function friendEntry(profile) {
-    return {
-      uid: profile.uid,
-      username: profile.username,
-      avatar: profile.avatar || null,
-      profileFrame: profile.profileFrame || 'default',
-    };
-  }
-
-  function hasFriend(profile, uid) {
-    return Array.isArray(profile?.friends) &&
-      profile.friends.some((friend) =>
-        friend && typeof friend === 'object' && friend.uid === uid,
-      );
-  }
-
-  function notifyUid(uid, payload) {
-    for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN && client.uid === uid) {
-        safeSend(client, payload);
-      }
+  const normalized = normalizeUsername(clean);
+  const normalizedSnap = await db.collection('_username_index').doc(normalized).get();
+  if (normalizedSnap.exists) {
+    const uid = normalizedSnap.data()?.uid;
+    if (uid) {
+      const profile = await loadPlayerProfile(uid);
+      return { uid, profile };
     }
   }
-
-  function utcDateKey(now = new Date()) {
-    return now.toISOString().slice(0, 10);
-  }
-
-  async function getFriendsProgress(uid) {
-    const today = utcDateKey();
-    const profile = await loadPlayerProfile(uid);
-    let raw = profile;
-    if (db) {
-      const snap = await db.collection('users').doc(profile.docId).get();
-      raw = snap.data() || {};
+  const indexSnap = await db.collection('_username_index').doc(clean).get();
+  if (indexSnap.exists) {
+    const uid = indexSnap.data()?.uid;
+    if (uid) {
+      const profile = await loadPlayerProfile(uid);
+      return { uid, profile };
     }
-    const matchesToday = raw.friendsMatchesDate === today
-      ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
-      : 0;
-    return {
-      matchesToday,
-      remainingToday: Math.max(0, FRIENDS_DAILY_MATCH_LIMIT - matchesToday),
-      level: Math.min(10, Math.max(1, matchesToday + 1)),
-      date: today,
-    };
   }
-
-  async function checkFriendsDailyLimit(uid) {
-    const progress = await getFriendsProgress(uid);
-    if (progress.remainingToday <= 0) throw new Error('FRIENDS_DAILY_LIMIT');
-    return progress;
+  const direct = await db.collection('users').doc(clean).get();
+  if (direct.exists) {
+    const data = direct.data();
+    if (data?.uid) return { uid: data.uid, profile: await loadPlayerProfile(data.uid) };
   }
+  return null;
+}
 
-  async function recordFriendsMatchProgress(room) {
-    const today = utcDateKey();
-    const playerIds = Object.keys(room.players);
-    const progressByUid = {};
-    if (!db) {
-      for (const id of playerIds) {
-        const player = room.players[id];
-        const profile = memoryUserStore.get(player.uid) || player.profile || {};
-        const current = profile.friendsMatchesDate === today
-          ? Math.max(0, Number(profile.friendsMatchesToday) || 0)
-          : 0;
-        const matchesToday = Math.min(FRIENDS_DAILY_MATCH_LIMIT, current + 1);
-        profile.friendsMatchesDate = today;
-        profile.friendsMatchesToday = matchesToday;
-        profile.friendsLevel = Math.min(10, matchesToday);
-        memoryUserStore.set(player.uid, profile);
-        progressByUid[player.uid] = {
-          matchesToday,
-          remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
-          completedLevel: Math.min(10, matchesToday),
-          nextLevel: Math.min(10, matchesToday + 1),
-          isFinalLevel: matchesToday === 10,
-        };
-      }
-      return progressByUid;
-    }
+function friendEntry(profile) {
+  return {
+    uid: profile.uid,
+    username: profile.username,
+    avatar: profile.avatar || null,
+    profileFrame: profile.profileFrame || 'default',
+  };
+}
 
-    const ledgerRef = db.collection('matchResults').doc(room.roomId);
-    const refs = playerIds.map((id) =>
-      db.collection('users').doc(room.players[id].docId),
+function hasFriend(profile, uid) {
+  return Array.isArray(profile?.friends) &&
+    profile.friends.some((friend) =>
+      friend && typeof friend === 'object' && friend.uid === uid,
     );
-    return db.runTransaction(async (tx) => {
-      const ledger = await tx.get(ledgerRef);
-      if (ledger.exists && ledger.data()?.friendsProgressByUid) {
-        return ledger.data().friendsProgressByUid;
+}
+
+function notifyUid(uid, payload) {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.uid === uid) {
+      safeSend(client, payload);
+    }
+  }
+}
+
+function utcDateKey(now = new Date()) {
+  return now.toISOString().slice(0, 10);
+}
+
+async function getFriendsProgress(uid) {
+  const today = utcDateKey();
+  const profile = await loadPlayerProfile(uid);
+  let raw = profile;
+  if (db) {
+    const snap = await db.collection('users').doc(profile.docId).get();
+    raw = snap.data() || {};
+  }
+  const matchesToday = raw.friendsMatchesDate === today
+    ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
+    : 0;
+  return {
+    matchesToday,
+    remainingToday: Math.max(0, FRIENDS_DAILY_MATCH_LIMIT - matchesToday),
+    level: Math.min(10, Math.max(1, matchesToday + 1)),
+    date: today,
+  };
+}
+
+async function checkFriendsDailyLimit(uid) {
+  const progress = await getFriendsProgress(uid);
+  if (progress.remainingToday <= 0) throw new Error('FRIENDS_DAILY_LIMIT');
+  return progress;
+}
+
+async function recordFriendsMatchProgress(room) {
+  const today = utcDateKey();
+  const playerIds = Object.keys(room.players);
+  const progressByUid = {};
+  if (!db) {
+    for (const id of playerIds) {
+      const player = room.players[id];
+      const profile = memoryUserStore.get(player.uid) || player.profile || {};
+      const current = profile.friendsMatchesDate === today
+        ? Math.max(0, Number(profile.friendsMatchesToday) || 0)
+        : 0;
+      const matchesToday = Math.min(FRIENDS_DAILY_MATCH_LIMIT, current + 1);
+      profile.friendsMatchesDate = today;
+      profile.friendsMatchesToday = matchesToday;
+      profile.friendsLevel = Math.min(10, matchesToday);
+      memoryUserStore.set(player.uid, profile);
+      progressByUid[player.uid] = {
+        matchesToday,
+        remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
+        completedLevel: Math.min(10, matchesToday),
+        nextLevel: Math.min(10, matchesToday + 1),
+        isFinalLevel: matchesToday === 10,
+      };
+    }
+    return progressByUid;
+  }
+
+  const ledgerRef = db.collection('matchResults').doc(room.roomId);
+  const refs = playerIds.map((id) =>
+    db.collection('users').doc(room.players[id].docId),
+  );
+  return db.runTransaction(async (tx) => {
+    const ledger = await tx.get(ledgerRef);
+    if (ledger.exists && ledger.data()?.friendsProgressByUid) {
+      return ledger.data().friendsProgressByUid;
+    }
+    const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
+    const updates = [];
+    for (let i = 0; i < playerIds.length; i += 1) {
+      const player = room.players[playerIds[i]];
+      const raw = snapshots[i].data() || {};
+      const current = raw.friendsMatchesDate === today
+        ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
+        : 0;
+      if (current >= FRIENDS_DAILY_MATCH_LIMIT) {
+        throw new Error('FRIENDS_DAILY_LIMIT');
       }
-      const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
-      const updates = [];
-      for (let i = 0; i < playerIds.length; i += 1) {
-        const player = room.players[playerIds[i]];
-        const raw = snapshots[i].data() || {};
-        const current = raw.friendsMatchesDate === today
-          ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
-          : 0;
-        if (current >= FRIENDS_DAILY_MATCH_LIMIT) {
-          throw new Error('FRIENDS_DAILY_LIMIT');
-        }
-        const matchesToday = current + 1;
-        const progress = {
-          matchesToday,
-          remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
-          completedLevel: Math.min(10, matchesToday),
-          nextLevel: Math.min(10, matchesToday + 1),
-          isFinalLevel: matchesToday === 10,
-        };
-        progressByUid[player.uid] = progress;
-        updates.push({
-          ref: refs[i],
-          data: {
-            friendsMatchesDate: today,
-            friendsMatchesToday: matchesToday,
-            friendsLevel: progress.nextLevel,
-            lastFriendsMatchAt: ServerTimestamp(),
-          },
-        });
-      }
-      for (const update of updates) tx.set(update.ref, update.data, { merge: true });
-      tx.set(ledgerRef, {
-        roomId: room.roomId,
-        matchSource: 'friends',
-        reason: room.finishReason || 'COMPLETED',
-        friendsProgressByUid: progressByUid,
-        completedAt: ServerTimestamp(),
-      }, { merge: true });
-      return progressByUid;
+      const matchesToday = current + 1;
+      const progress = {
+        matchesToday,
+        remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
+        completedLevel: Math.min(10, matchesToday),
+        nextLevel: Math.min(10, matchesToday + 1),
+        isFinalLevel: matchesToday === 10,
+      };
+      progressByUid[player.uid] = progress;
+      updates.push({
+        ref: refs[i],
+        data: {
+          friendsMatchesDate: today,
+          friendsMatchesToday: matchesToday,
+          friendsLevel: progress.nextLevel,
+          lastFriendsMatchAt: ServerTimestamp(),
+        },
+      });
+    }
+    for (const update of updates) tx.set(update.ref, update.data, { merge: true });
+    tx.set(ledgerRef, {
+      roomId: room.roomId,
+      matchSource: 'friends',
+      reason: room.finishReason || 'COMPLETED',
+      friendsProgressByUid: progressByUid,
+      completedAt: ServerTimestamp(),
+    }, { merge: true });
+    return progressByUid;
+  });
+}
+
+async function notifyPendingFriendRequests(ws) {
+  if (!db || !ws.uid) return;
+  const snapshot = await db.collection('friendRequests')
+    .where('toUid', '==', ws.uid)
+    .get();
+  for (const doc of snapshot.docs) {
+    const request = doc.data();
+    if (request.status !== 'pending') continue;
+    safeSend(ws, {
+      type: 'friend_request:received',
+      requestId: doc.id,
+      fromUid: request.fromUid,
+      fromUsername: request.fromUsername,
+      fromAvatar: request.fromAvatar || null,
     });
   }
+}
 
-    async function notifyPendingFriendRequests(ws) {
-      if (!db || !ws.uid) return;
-      const snapshot = await db.collection('friendRequests')
-        .where('toUid', '==', ws.uid)
-        .get();
-      for (const doc of snapshot.docs) {
-        const request = doc.data();
-        if (request.status !== 'pending') continue;
-        safeSend(ws, {
-          type: 'friend_request:received',
-          requestId: doc.id,
-          fromUid: request.fromUid,
-          fromUsername: request.fromUsername,
-          fromAvatar: request.fromAvatar || null,
-        });
-      }
+async function handleFriendRequestSend(ws, request) {
+  if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+  try {
+    const sender = await loadPlayerProfile(ws.uid);
+    const target = await resolveUsername(request?.username);
+    if (!target) return privateRoomError(ws, 'USER_NOT_FOUND', 'Bu kullanıcı adı bulunamadı.');
+    if (target.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendine istek gönderemezsin.');
+    if (hasFriend(sender, target.uid)) {
+      safeSend(ws, { type: 'friend_request:sent', status: 'already_friends' });
+      return;
     }
 
-    async function handleFriendRequestSend(ws, request) {
-      if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
-      try {
-        const sender = await loadPlayerProfile(ws.uid);
-        const target = await resolveUsername(request?.username);
-        if (!target) return privateRoomError(ws, 'USER_NOT_FOUND', 'Bu kullanıcı adı bulunamadı.');
-        if (target.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendine istek gönderemezsin.');
-        if (hasFriend(sender, target.uid)) {
-          safeSend(ws, { type: 'friend_request:sent', status: 'already_friends' });
-          return;
-        }
-
-        const requests = db
-          ? db.collection('friendRequests')
-          : null;
-        const pending = db
-          ? await Promise.all([
-              requests.where('fromUid', '==', ws.uid).get(),
-              requests.where('toUid', '==', ws.uid).get(),
-            ])
-          : null;
-        let existing = pending
-          ? pending.flatMap((snapshot) => snapshot.docs).find((doc) => {
-              const item = doc.data();
-              const isOutgoing = item.fromUid === ws.uid && item.toUid === target.uid;
-              const isIncoming = item.fromUid === target.uid && item.toUid === ws.uid;
-              return (isOutgoing || isIncoming) && item.status === 'pending';
-            })
-          : null;
-        if (!db) {
-          const memoryExisting = [...memoryFriendRequests.entries()].find(([, item]) => {
-            if (item.status !== 'pending') return false;
-            return (item.fromUid === ws.uid && item.toUid === target.uid) ||
-              (item.fromUid === target.uid && item.toUid === ws.uid);
-          });
-          if (memoryExisting) {
-            existing = { id: memoryExisting[0], data: () => memoryExisting[1] };
-          }
-        }
-        if (existing) {
-          const existingData = existing.data();
-          if (existingData.fromUid === ws.uid) {
-            notifyUid(target.uid, {
-              type: 'friend_request:received',
-              requestId: existing.id,
-              fromUid: ws.uid,
-              fromUsername: sender.username,
-              fromAvatar: sender.avatar || null,
-            });
-          } else {
-            notifyUid(ws.uid, {
-              type: 'friend_request:received',
-              requestId: existing.id,
-              fromUid: target.uid,
-              fromUsername: target.profile.username,
-              fromAvatar: target.profile.avatar || null,
-            });
-          }
-          safeSend(ws, { type: 'friend_request:sent', status: 'already_pending' });
-          return;
-        }
-
-        const requestId = randomUUID();
-        const payload = {
-          fromUid: ws.uid,
-          fromUsername: sender.username,
-          fromAvatar: sender.avatar || null,
-          toUid: target.uid,
-          toUsername: target.profile.username,
-          status: 'pending',
-          createdAt: ServerTimestamp(),
-        };
-        if (db) {
-          await requests.doc(requestId).create(payload);
-        } else {
-          memoryFriendRequests.set(requestId, {
-            ...payload,
-            createdAt: Date.now(),
-          });
-        }
+    const requests = db
+      ? db.collection('friendRequests')
+      : null;
+    const pending = db
+      ? await Promise.all([
+          requests.where('fromUid', '==', ws.uid).get(),
+          requests.where('toUid', '==', ws.uid).get(),
+        ])
+      : null;
+    let existing = pending
+      ? pending.flatMap((snapshot) => snapshot.docs).find((doc) => {
+          const item = doc.data();
+          const isOutgoing = item.fromUid === ws.uid && item.toUid === target.uid;
+          const isIncoming = item.fromUid === target.uid && item.toUid === ws.uid;
+          return (isOutgoing || isIncoming) && item.status === 'pending';
+        })
+      : null;
+    if (!db) {
+      const memoryExisting = [...memoryFriendRequests.entries()].find(([, item]) => {
+        if (item.status !== 'pending') return false;
+        return (item.fromUid === ws.uid && item.toUid === target.uid) ||
+          (item.fromUid === target.uid && item.toUid === ws.uid);
+      });
+      if (memoryExisting) {
+        existing = { id: memoryExisting[0], data: () => memoryExisting[1] };
+      }
+    }
+    if (existing) {
+      const existingData = existing.data();
+      if (existingData.fromUid === ws.uid) {
         notifyUid(target.uid, {
           type: 'friend_request:received',
-          requestId,
+          requestId: existing.id,
           fromUid: ws.uid,
           fromUsername: sender.username,
           fromAvatar: sender.avatar || null,
         });
-        safeSend(ws, { type: 'friend_request:sent', status: 'sent', username: target.profile.username });
-      } catch (error) {
-        console.error(`[FRIEND REQUEST] İstek gönderilemedi (${ws.uid}): ${error.message}`);
-        privateRoomError(ws, 'FRIEND_REQUEST_FAILED', 'Arkadaşlık isteği gönderilemedi.');
-      }
-    }
-
-    async function handleFriendRequestAccept(ws, request) {
-      if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
-      const requestId = String(request?.requestId || '');
-      try {
-        let requestData;
-        let requestRef;
-        if (db) {
-          requestRef = db.collection('friendRequests').doc(requestId);
-          const requestSnap = await requestRef.get();
-          requestData = requestSnap.exists ? requestSnap.data() : null;
-        } else {
-          requestData = memoryFriendRequests.get(requestId) || null;
-        }
-        if (!requestData || requestData.toUid !== ws.uid || requestData.status !== 'pending') {
-          return privateRoomError(ws, 'FRIEND_REQUEST_INVALID', 'Arkadaşlık isteği artık geçerli değil.');
-        }
-
-        const sender = await loadPlayerProfile(requestData.fromUid);
-        const receiver = await loadPlayerProfile(ws.uid);
-        if (db) {
-          const senderRef = db.collection('users').doc(sender.docId);
-          const receiverRef = db.collection('users').doc(receiver.docId);
-          await db.runTransaction(async (tx) => {
-            const [latestRequest, senderSnap, receiverSnap] = await Promise.all([
-              tx.get(requestRef),
-              tx.get(senderRef),
-              tx.get(receiverRef),
-            ]);
-            if (!latestRequest.exists || latestRequest.data()?.status !== 'pending' ||
-                latestRequest.data()?.toUid !== ws.uid) {
-              throw new Error('FRIEND_REQUEST_INVALID');
-            }
-            const senderFriends = Array.isArray(senderSnap.data()?.friends)
-              ? [...senderSnap.data().friends]
-              : [];
-            const receiverFriends = Array.isArray(receiverSnap.data()?.friends)
-              ? [...receiverSnap.data().friends]
-              : [];
-            if (!senderFriends.some((friend) => friend?.uid === ws.uid)) {
-              senderFriends.push(friendEntry(receiver));
-            }
-            if (!receiverFriends.some((friend) => friend?.uid === sender.uid)) {
-              receiverFriends.push(friendEntry(sender));
-            }
-            tx.update(senderRef, { friends: senderFriends });
-            tx.update(receiverRef, { friends: receiverFriends });
-            tx.update(requestRef, { status: 'accepted', processedAt: ServerTimestamp() });
-          });
-        } else {
-          const senderFriends = Array.isArray(sender.friends) ? sender.friends : [];
-          const receiverFriends = Array.isArray(receiver.friends) ? receiver.friends : [];
-          if (!senderFriends.some((friend) => friend?.uid === ws.uid)) senderFriends.push(friendEntry(receiver));
-          if (!receiverFriends.some((friend) => friend?.uid === sender.uid)) receiverFriends.push(friendEntry(sender));
-          sender.friends = senderFriends;
-          receiver.friends = receiverFriends;
-          memoryUserStore.set(sender.uid, sender);
-          memoryUserStore.set(receiver.uid, receiver);
-          memoryFriendRequests.set(requestId, { ...requestData, status: 'accepted' });
-        }
-
-        const accepted = { type: 'friend_request:accepted', username: sender.username };
-        safeSend(ws, accepted);
-        notifyUid(sender.uid, {
-          type: 'friend_request:accepted',
-          username: receiver.username,
-        });
-      } catch (error) {
-        console.warn(`[FRIEND REQUEST] Kabul edilemedi (${requestId}): ${error.message}`);
-        privateRoomError(ws, 'FRIEND_REQUEST_ACCEPT_FAILED', 'Arkadaşlık isteği kabul edilemedi.');
-      }
-    }
-
-    async function handleFriendRequestDecline(ws, request) {
-      if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
-      const requestId = String(request?.requestId || '');
-      try {
-        if (db) {
-          const requestRef = db.collection('friendRequests').doc(requestId);
-          await db.runTransaction(async (tx) => {
-            const snapshot = await tx.get(requestRef);
-            const data = snapshot.data();
-            if (!snapshot.exists || data?.toUid !== ws.uid || data.status !== 'pending') {
-              throw new Error('FRIEND_REQUEST_INVALID');
-            }
-            tx.update(requestRef, { status: 'declined', processedAt: ServerTimestamp() });
-          });
-        } else {
-          const item = memoryFriendRequests.get(requestId);
-          if (!item || item.toUid !== ws.uid || item.status !== 'pending') {
-            throw new Error('FRIEND_REQUEST_INVALID');
-          }
-          memoryFriendRequests.set(requestId, { ...item, status: 'declined' });
-        }
-        safeSend(ws, { type: 'friend_request:declined' });
-      } catch (error) {
-        privateRoomError(ws, 'FRIEND_REQUEST_DECLINE_FAILED', 'İstek reddedilemedi.');
-      }
-    }
-  function generatePrivateRoomId() {
-    let roomId;
-    do {
-      roomId = String(Math.floor(100000 + Math.random() * 900000));
-    } while (privateRooms.has(roomId));
-    return roomId;
-  }
-
-  async function handlePrivateRoomCreate(ws, request) {
-    if (!ws.uid) {
-      try {
-        ws.uid = await verifyClientAuth(request);
-      } catch (_) {
-        privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
-        return;
-      }
-    }
-    if (ws.roomId || ws.privateRoomId || uidIsAlreadyPlaying(ws.uid)) {
-      privateRoomError(ws, 'ALREADY_IN_ROOM', 'Zaten aktif bir maçın veya odan var.');
-      return;
-    }
-    if ([...privateRooms.values()].some((room) => room.ownerUid === ws.uid || room.guestUid === ws.uid)) {
-      privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
-      return;
-    }
-
-    let profile;
-    let ownerProgress;
-    try {
-      profile = await loadPlayerProfile(ws.uid);
-      ownerProgress = await checkFriendsDailyLimit(ws.uid);
-    } catch (error) {
-      privateRoomError(
-        ws,
-        error.message === 'FRIENDS_DAILY_LIMIT'
-          ? 'FRIENDS_DAILY_LIMIT'
-          : 'PROFILE_LOAD_FAILED',
-        error.message === 'FRIENDS_DAILY_LIMIT'
-          ? 'Bugünkü 10 arkadaş maç hakkını tamamladın.'
-          : 'Oyuncu profili yüklenemedi.',
-      );
-      return;
-    }
-    if ([...privateRooms.values()].some((room) =>
-      room.ownerUid === ws.uid || room.guestUid === ws.uid,
-    )) {
-      return privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
-    }
-    const duration = Number(request?.duration) === 5 ? 5 : 3;
-    const rules = {
-      plusOneEnabled: request?.rules?.plusOneEnabled !== false,
-      plusTwoEnabled: request?.rules?.plusTwoEnabled !== false,
-    };
-    const roomId = generatePrivateRoomId();
-    const room = {
-      roomId,
-      ownerUid: ws.uid,
-      ownerWs: ws,
-      ownerName: cleanName(profile.username),
-      ownerAvatar: profile.avatar || null,
-      guestUid: null,
-      guestWs: null,
-      guestName: null,
-      guestAvatar: null,
-      guestProgress: null,
-      duration,
-      rules,
-      ownerProgress,
-      status: 'waiting',
-      createdAt: Date.now(),
-    };
-    ws.privateRoomId = roomId;
-    privateRooms.set(roomId, room);
-    ws.avatar = profile.avatar || null;
-    ws.playerName = room.ownerName;
-    safeSend(ws, {
-      type: 'private_room:created',
-      roomId,
-      ownerName: room.ownerName,
-      ownerAvatar: room.ownerAvatar,
-      duration,
-      rules,
-      progress: room.ownerProgress,
-    });
-  }
-
-  async function handlePrivateRoomJoin(ws, request) {
-    if (!ws.uid) {
-      try {
-        ws.uid = await verifyClientAuth(request);
-      } catch (_) {
-        privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
-        return;
-      }
-    }
-    const roomId = String(request?.roomId || '').trim();
-    const room = privateRooms.get(roomId);
-    if (!room) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
-    if (room.status !== 'waiting') return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda başlamış veya dolu.');
-    if (room.ownerUid === ws.uid) return privateRoomError(ws, 'OWNER_CANNOT_JOIN', 'Oda sahibin katılamazsın.');
-    if (room.guestUid) return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
-    if (
-      ws.roomId ||
-      ws.privateRoomId ||
-      uidIsAlreadyPlaying(ws.uid) ||
-      [...privateRooms.values()].some((active) =>
-        active.ownerUid === ws.uid || active.guestUid === ws.uid,
-      )
-    ) {
-      return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
-    }
-
-    let profile;
-    let guestProgress;
-    try {
-      profile = await loadPlayerProfile(ws.uid);
-      guestProgress = await checkFriendsDailyLimit(ws.uid);
-    } catch (error) {
-      privateRoomError(
-        ws,
-        error.message === 'FRIENDS_DAILY_LIMIT'
-          ? 'FRIENDS_DAILY_LIMIT'
-          : 'PROFILE_LOAD_FAILED',
-        error.message === 'FRIENDS_DAILY_LIMIT'
-          ? 'Oyuncunun bugünkü arkadaş maç hakkı dolmuş.'
-          : 'Oyuncu profili yüklenemedi.',
-      );
-      return;
-    }
-    if (room.status !== 'waiting' || room.guestUid) {
-      return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
-    }
-    if ([...privateRooms.values()].some((active) =>
-      active.roomId !== roomId &&
-      (active.ownerUid === ws.uid || active.guestUid === ws.uid),
-    )) {
-      return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
-    }
-    room.guestUid = ws.uid;
-    room.guestWs = ws;
-    room.guestName = cleanName(profile.username);
-    room.guestAvatar = profile.avatar || null;
-    room.guestProgress = guestProgress;
-    ws.privateRoomId = roomId;
-    ws.playerName = room.guestName;
-    ws.avatar = room.guestAvatar;
-
-    safeSend(room.ownerWs, {
-      type: 'private_room:player_joined',
-      roomId,
-      guestName: room.guestName,
-      guestAvatar: room.guestAvatar,
-      duration: room.duration,
-      rules: room.rules,
-      progress: room.ownerProgress,
-    });
-    safeSend(ws, {
-      type: 'private_room:joined',
-      roomId,
-      ownerName: room.ownerName,
-      ownerAvatar: room.ownerAvatar,
-      guestName: room.guestName,
-      guestAvatar: room.guestAvatar,
-      duration: room.duration,
-      rules: room.rules,
-      progress: guestProgress,
-    });
-  }
-
-  async function handlePrivateRoomStart(ws, request) {
-    const roomId = String(request?.roomId || ws.privateRoomId || '').trim();
-    const room = privateRooms.get(roomId);
-    if (!room || room.ownerUid !== ws.uid) {
-      return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
-    }
-    if (room.status !== 'waiting') {
-      return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda zaten başlatıldı.');
-    }
-    if (!room.guestUid || !room.guestWs || room.guestWs.readyState !== WebSocket.OPEN) {
-      return privateRoomError(ws, 'PLAYER_NOT_READY', 'Başlatmak için arkadaşının katılmasını bekle.');
-    }
-    try {
-      await checkFriendsDailyLimit(room.ownerUid);
-      await checkFriendsDailyLimit(room.guestUid);
-    } catch (_) {
-      return privateRoomError(ws, 'FRIENDS_DAILY_LIMIT', 'Oyunculardan birinin günlük arkadaş maç hakkı dolmuş.');
-    }
-    startPrivateRoom(room);
-  }
-
-  async function handlePrivateRoomInvite(ws, request) {
-    const roomId = String(request?.roomId || '').trim();
-    const room = privateRooms.get(roomId);
-    if (!room || room.ownerUid !== ws.uid) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
-    if (room.status !== 'waiting' || room.guestUid) return privateRoomError(ws, 'ROOM_NOT_AVAILABLE', 'Oda artık davet almıyor.');
-
-    let resolved;
-    try {
-      resolved = await resolveUsername(request?.username);
-      if (!resolved) return privateRoomError(ws, 'USER_NOT_FOUND', 'Kullanıcı bulunamadı.');
-      if (resolved.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendini davet edemezsin.');
-      const ownerProfile = await loadPlayerProfile(ws.uid);
-      if (!hasFriend(ownerProfile, resolved.uid)) {
-        return privateRoomError(ws, 'NOT_FRIENDS', 'Önce arkadaşlık isteği gönderip kabul edilmesini bekle.');
-      }
-      if (uidIsAlreadyPlaying(resolved.uid)) return privateRoomError(ws, 'TARGET_IN_MATCH', 'Oyuncu zaten bir maçta.');
-      await checkFriendsDailyLimit(resolved.uid);
-    } catch (error) {
-      return privateRoomError(
-        ws,
-        error.message === 'FRIENDS_DAILY_LIMIT' ? 'FRIENDS_DAILY_LIMIT' : 'USER_LOOKUP_FAILED',
-        error.message === 'FRIENDS_DAILY_LIMIT'
-          ? 'Arkadaşının günlük maç hakkı dolmuş.'
-          : 'Arkadaş oyuncu doğrulanamadı.',
-      );
-    }
-
-    const inviteId = randomUUID();
-    privateInvites.set(inviteId, {
-      inviteId,
-      roomId,
-      senderUid: ws.uid,
-      senderName: room.ownerName,
-      targetUid: resolved.uid,
-      expiresAt: Date.now() + 60 * 1000,
-    });
-    for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN && client.uid === resolved.uid) {
-        safeSend(client, {
-          type: 'private_room:invite_received',
-          inviteId,
-          roomId,
-          inviterName: room.ownerName,
-          duration: room.duration,
-          rules: room.rules,
-          expiresAt: Date.now() + 60 * 1000,
+      } else {
+        notifyUid(ws.uid, {
+          type: 'friend_request:received',
+          requestId: existing.id,
+          fromUid: target.uid,
+          fromUsername: target.profile.username,
+          fromAvatar: target.profile.avatar || null,
         });
       }
-    }
-    safeSend(ws, { type: 'private_room:invite_sent', inviteId, roomId, username: resolved.profile.username });
-  }
-
-  function handlePrivateRoomAcceptInvite(ws, request) {
-    const invite = privateInvites.get(String(request?.inviteId || ''));
-    if (!invite) return privateRoomError(ws, 'INVITE_INVALID', 'Geçersiz davet.');
-    if (invite.targetUid !== ws.uid) return privateRoomError(ws, 'INVITE_INVALID', 'Bu davet sana ait değil.');
-    if (Date.now() > invite.expiresAt) {
-      privateInvites.delete(invite.inviteId);
-      return privateRoomError(ws, 'INVITE_EXPIRED', 'Davetin süresi doldu.');
-    }
-    privateInvites.delete(invite.inviteId);
-    handlePrivateRoomJoin(ws, { roomId: invite.roomId, uid: ws.uid });
-  }
-
-  function handlePrivateRoomDeclineInvite(ws, request) {
-    const invite = privateInvites.get(String(request?.inviteId || ''));
-    if (!invite) return;
-    privateInvites.delete(invite.inviteId);
-    const room = privateRooms.get(invite.roomId);
-    if (room?.ownerWs) {
-      safeSend(room.ownerWs, {
-        type: 'private_room:invite_declined',
-        inviteId: invite.inviteId,
-        roomId: invite.roomId,
-      });
-    }
-  }
-
-  function handlePrivateRoomLeave(ws) {
-    const roomId = ws.privateRoomId;
-    if (!roomId) return;
-    const room = privateRooms.get(roomId);
-    if (!room) return;
-    if (room.ownerUid === ws.uid) {
-      if (room.status === 'waiting') {
-        if (room.guestWs) safeSend(room.guestWs, { type: 'private_room:error', code: 'ROOM_CANCELLED', message: 'Oda sahibi odayı iptal etti.' });
-        privateRooms.delete(roomId);
-        ws.privateRoomId = null;
-      }
-    } else if (room.guestUid === ws.uid && room.status === 'waiting') {
-      room.guestUid = null;
-      room.guestWs = null;
-      room.guestName = null;
-      room.guestAvatar = null;
-      ws.privateRoomId = null;
-      safeSend(room.ownerWs, { type: 'private_room:player_left', roomId });
-    }
-  }
-
-  async function handleFindMatch(ws, request) {
-    if (ws.roomId || ws.privateRoomId) {
-      safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
+      safeSend(ws, { type: 'friend_request:sent', status: 'already_pending' });
       return;
     }
-    if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
 
-    if (!ws.uid) {
-      try {
-        ws.uid = await verifyClientAuth(request);
-      } catch (err) {
-        safeSend(ws, {
-          type: 'ERROR',
-          code: 'AUTH_REQUIRED',
-          message: 'Oyuncu oturumu doğrulanamadı.',
-        });
-        return;
-      }
-    }
-
-    try {
-      const profile = await loadPlayerProfile(ws.uid);
-      const playerName = cleanName(request?.playerName || profile.username);
-      ws.playerName = playerName;
-      ws.avatar = profile.avatar || null;
-
-      if (!economy.canEnterMatch(profile.coin)) {
-        safeSend(ws, {
-          type: 'INSUFFICIENT_COINS',
-          requiredCoins: MINIMUM_MATCH_BALANCE,
-          currentCoins: profile.coin,
-          message: 'Klasik mod için en az 100 Altın gerekiyor.',
-        });
-        console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${MINIMUM_MATCH_BALANCE})`);
-        return;
-      }
-
-      const uidAlreadyPlaying = [...rooms.values()].some((room) =>
-        Object.values(room.players).some((player) => player.uid === ws.uid),
-      );
-      const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
-      if (uidAlreadyPlaying || uidAlreadyQueued) {
-        safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
-        return;
-      }
-
-      if (ws.readyState !== WebSocket.OPEN) return;
-
-      matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
-      safeSend(ws, {
-        type: 'SEARCHING',
-        coin: profile.coin,
-        winStreak: profile.winStreak,
-        leagueTier: profile.leagueTier,
-      });
-      console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
-
-      tryMatch();
-    } catch (err) {
-      console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
-      safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
-    }
-  }
-
-  function tryMatch() {
-    matchmakingQueue = matchmakingQueue.filter((p) => p.ws && p.ws.readyState === WebSocket.OPEN);
-
-    while (matchmakingQueue.length >= 2) {
-      const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
-      if (!pair) return;
-
-      const highIndex = Math.max(pair.firstIndex, pair.secondIndex);
-      const lowIndex = Math.min(pair.firstIndex, pair.secondIndex);
-
-      const player2 = matchmakingQueue.splice(highIndex, 1)[0];
-      const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
-
-      if (player1 && player2) {
-        createMatchRoom(player1, player2);
-      }
-    }
-  }
-
-  function createMatchRoom(p1, p2, privateConfig = null) {
-    const roomId = randomUUID().slice(0, 8);
-    const firstPlayer = Math.random() < 0.5 ? p1 : p2;
-    const now = Date.now();
-    const durationMinutes = privateConfig?.duration || 3;
-    const matchDurationMs = privateConfig ? durationMinutes * 60 * 1000 : MATCH_DURATION_MS;
-    const endsAt = now + matchDurationMs + INTRO_DELAY_MS;
-    const deck = createFullDeck(privateConfig?.rules || null);
-
-    const p1Slots = createInitialSlots(deck);
-    const p2Slots = createInitialSlots(deck);
-
-    const roomState = {
-      roomId,
-      matchSource: privateConfig ? 'friends' : 'matchmaking',
-      gameMode: privateConfig ? 'private_room' : 'classic',
-      privateRoomId: privateConfig?.roomId || null,
-      duration: durationMinutes,
-      rules: privateConfig?.rules || null,
-      friendsLevelByUid: privateConfig?.friendsLevelByUid || null,
-      isFriendsContinuation: privateConfig?.isFriendsContinuation === true,
-      deck,
-      discardPile: [],
-      turnPlayerId: firstPlayer.ws.id,
-      startedAt: now,
-      endsAt,
-      turnEndsAt: now + INTRO_DELAY_MS + TURN_DURATION_MS,
-      turnDurationMs: TURN_DURATION_MS,
-      isFinished: false,
-      timer: null,
-      turnTimer: null,
-      players: {
-        [p1.ws.id]: {
-          ws: p1.ws,
-          name: p1.playerName,
-          avatar: p1.profile.avatar || null,
-          profileFrame: p1.profile.profileFrame || 'default',
-          uid: p1.profile.uid || '',
-          docId: p1.profile.docId,
-          startingCoins: Number(p1.profile.coin) || 0,
-          playerSkillRating: p1.profile.playerSkillRating || 1000,
-          careerWinStreak: p1.profile.winStreak || 0,
-          leagueTier: p1.profile.leagueTier || 'BRONZE',
-          heldCard: null,
-          savedSpecialCards: [],
-          pendingFlipCount: 0,
-          specialFromHeld: false,
-          dryStreak: 0,
-          consecutiveHits: 0,
-          placedThisTurn: false,
-          slots: p1Slots,
-        },
-        [p2.ws.id]: {
-          ws: p2.ws,
-          name: p2.playerName,
-          avatar: p2.profile.avatar || null,
-          profileFrame: p2.profile.profileFrame || 'default',
-          uid: p2.profile.uid || '',
-          docId: p2.profile.docId,
-          startingCoins: Number(p2.profile.coin) || 0,
-          playerSkillRating: p2.profile.playerSkillRating || 1000,
-          careerWinStreak: p2.profile.winStreak || 0,
-          leagueTier: p2.profile.leagueTier || 'BRONZE',
-          heldCard: null,
-          savedSpecialCards: [],
-          pendingFlipCount: 0,
-          specialFromHeld: false,
-          dryStreak: 0,
-          consecutiveHits: 0,
-          placedThisTurn: false,
-          slots: p2Slots,
-        },
-      },
-    };
-
-    roomState.timer = setTimeout(() => {
-      handleMatchTimeout(roomId);
-    }, matchDurationMs + INTRO_DELAY_MS);
-
-    scheduleTurnTimer(roomState, INTRO_DELAY_MS);
-
-    p1.ws.roomId = roomId;
-    p2.ws.roomId = roomId;
-    p1.ws.privateRoomId = null;
-    p2.ws.privateRoomId = null;
-    rooms.set(roomId, roomState);
-
-    console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
-
-    sendMatchFound(p1.ws, p2.ws, roomState);
-    sendMatchFound(p2.ws, p1.ws, roomState);
-    return roomState;
-  }
-
-  function startPrivateRoom(room) {
-    if (!room || room.status !== 'waiting') return;
-    room.status = 'starting';
+    const requestId = randomUUID();
     const payload = {
-      type: 'private_room:starting',
-      matchSource: 'friends',
-      gameMode: 'private_room',
+      fromUid: ws.uid,
+      fromUsername: sender.username,
+      fromAvatar: sender.avatar || null,
+      toUid: target.uid,
+      toUsername: target.profile.username,
+      status: 'pending',
+      createdAt: ServerTimestamp(),
+    };
+    if (db) {
+      await requests.doc(requestId).create(payload);
+    } else {
+      memoryFriendRequests.set(requestId, {
+        ...payload,
+        createdAt: Date.now(),
+      });
+    }
+    notifyUid(target.uid, {
+      type: 'friend_request:received',
+      requestId,
+      fromUid: ws.uid,
+      fromUsername: sender.username,
+      fromAvatar: sender.avatar || null,
+    });
+    safeSend(ws, { type: 'friend_request:sent', status: 'sent', username: target.profile.username });
+  } catch (error) {
+    console.error(`[FRIEND REQUEST] İstek gönderilemedi (${ws.uid}): ${error.message}`);
+    privateRoomError(ws, 'FRIEND_REQUEST_FAILED', 'Arkadaşlık isteği gönderilemedi.');
+  }
+}
+
+async function handleFriendRequestAccept(ws, request) {
+  if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+  const requestId = String(request?.requestId || '');
+  try {
+    let requestData;
+    let requestRef;
+    if (db) {
+      requestRef = db.collection('friendRequests').doc(requestId);
+      const requestSnap = await requestRef.get();
+      requestData = requestSnap.exists ? requestSnap.data() : null;
+    } else {
+      requestData = memoryFriendRequests.get(requestId) || null;
+    }
+    if (!requestData || requestData.toUid !== ws.uid || requestData.status !== 'pending') {
+      return privateRoomError(ws, 'FRIEND_REQUEST_INVALID', 'Arkadaşlık isteği artık geçerli değil.');
+    }
+
+    const sender = await loadPlayerProfile(requestData.fromUid);
+    const receiver = await loadPlayerProfile(ws.uid);
+    if (db) {
+      const senderRef = db.collection('users').doc(sender.docId);
+      const receiverRef = db.collection('users').doc(receiver.docId);
+      await db.runTransaction(async (tx) => {
+        const [latestRequest, senderSnap, receiverSnap] = await Promise.all([
+          tx.get(requestRef),
+          tx.get(senderRef),
+          tx.get(receiverRef),
+        ]);
+        if (!latestRequest.exists || latestRequest.data()?.status !== 'pending' ||
+            latestRequest.data()?.toUid !== ws.uid) {
+          throw new Error('FRIEND_REQUEST_INVALID');
+        }
+        const senderFriends = Array.isArray(senderSnap.data()?.friends)
+          ? [...senderSnap.data().friends]
+          : [];
+        const receiverFriends = Array.isArray(receiverSnap.data()?.friends)
+          ? [...receiverSnap.data().friends]
+          : [];
+        if (!senderFriends.some((friend) => friend?.uid === ws.uid)) {
+          senderFriends.push(friendEntry(receiver));
+        }
+        if (!receiverFriends.some((friend) => friend?.uid === sender.uid)) {
+          receiverFriends.push(friendEntry(sender));
+        }
+        tx.update(senderRef, { friends: senderFriends });
+        tx.update(receiverRef, { friends: receiverFriends });
+        tx.update(requestRef, { status: 'accepted', processedAt: ServerTimestamp() });
+      });
+    } else {
+      const senderFriends = Array.isArray(sender.friends) ? sender.friends : [];
+      const receiverFriends = Array.isArray(receiver.friends) ? receiver.friends : [];
+      if (!senderFriends.some((friend) => friend?.uid === ws.uid)) senderFriends.push(friendEntry(receiver));
+      if (!receiverFriends.some((friend) => friend?.uid === sender.uid)) receiverFriends.push(friendEntry(sender));
+      sender.friends = senderFriends;
+      receiver.friends = receiverFriends;
+      memoryUserStore.set(sender.uid, sender);
+      memoryUserStore.set(receiver.uid, receiver);
+      memoryFriendRequests.set(requestId, { ...requestData, status: 'accepted' });
+    }
+
+    const accepted = { type: 'friend_request:accepted', username: sender.username };
+    safeSend(ws, accepted);
+    notifyUid(sender.uid, {
+      type: 'friend_request:accepted',
+      username: receiver.username,
+    });
+  } catch (error) {
+    console.warn(`[FRIEND REQUEST] Kabul edilemedi (${requestId}): ${error.message}`);
+    privateRoomError(ws, 'FRIEND_REQUEST_ACCEPT_FAILED', 'Arkadaşlık isteği kabul edilemedi.');
+  }
+}
+
+async function handleFriendRequestDecline(ws, request) {
+  if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+  const requestId = String(request?.requestId || '');
+  try {
+    if (db) {
+      const requestRef = db.collection('friendRequests').doc(requestId);
+      await db.runTransaction(async (tx) => {
+        const snapshot = await tx.get(requestRef);
+        const data = snapshot.data();
+        if (!snapshot.exists || data?.toUid !== ws.uid || data.status !== 'pending') {
+          throw new Error('FRIEND_REQUEST_INVALID');
+        }
+        tx.update(requestRef, { status: 'declined', processedAt: ServerTimestamp() });
+      });
+    } else {
+      const item = memoryFriendRequests.get(requestId);
+      if (!item || item.toUid !== ws.uid || item.status !== 'pending') {
+        throw new Error('FRIEND_REQUEST_INVALID');
+      }
+      memoryFriendRequests.set(requestId, { ...item, status: 'declined' });
+    }
+    safeSend(ws, { type: 'friend_request:declined' });
+  } catch (error) {
+    privateRoomError(ws, 'FRIEND_REQUEST_DECLINE_FAILED', 'İstek reddedilemedi.');
+  }
+}
+
+function generatePrivateRoomId() {
+  let roomId;
+  do {
+    roomId = String(Math.floor(100000 + Math.random() * 900000));
+  } while (privateRooms.has(roomId));
+  return roomId;
+}
+
+async function handlePrivateRoomCreate(ws, request) {
+  if (!ws.uid) {
+    try {
+      ws.uid = await verifyClientAuth(request);
+    } catch (_) {
+      privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+      return;
+    }
+  }
+  if (ws.roomId || ws.privateRoomId || uidIsAlreadyPlaying(ws.uid)) {
+    privateRoomError(ws, 'ALREADY_IN_ROOM', 'Zaten aktif bir maçın veya odan var.');
+    return;
+  }
+  if ([...privateRooms.values()].some((room) => room.ownerUid === ws.uid || room.guestUid === ws.uid)) {
+    privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
+    return;
+  }
+
+  let profile;
+  let ownerProgress;
+  try {
+    profile = await loadPlayerProfile(ws.uid);
+    ownerProgress = await checkFriendsDailyLimit(ws.uid);
+  } catch (error) {
+    privateRoomError(
+      ws,
+      error.message === 'FRIENDS_DAILY_LIMIT'
+        ? 'FRIENDS_DAILY_LIMIT'
+        : 'PROFILE_LOAD_FAILED',
+      error.message === 'FRIENDS_DAILY_LIMIT'
+        ? 'Bugünkü 10 arkadaş maç hakkını tamamladın.'
+        : 'Oyuncu profili yüklenemedi.',
+    );
+    return;
+  }
+  if ([...privateRooms.values()].some((room) =>
+    room.ownerUid === ws.uid || room.guestUid === ws.uid,
+  )) {
+    return privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
+  }
+  const duration = Number(request?.duration) === 5 ? 5 : 3;
+  const rules = {
+    plusOneEnabled: request?.rules?.plusOneEnabled !== false,
+    plusTwoEnabled: request?.rules?.plusTwoEnabled !== false,
+  };
+  const roomId = generatePrivateRoomId();
+  const room = {
+    roomId,
+    ownerUid: ws.uid,
+    ownerWs: ws,
+    ownerName: cleanName(profile.username),
+    ownerAvatar: profile.avatar || null,
+    guestUid: null,
+    guestWs: null,
+    guestName: null,
+    guestAvatar: null,
+    guestProgress: null,
+    duration,
+    rules,
+    ownerProgress,
+    status: 'waiting',
+    createdAt: Date.now(),
+  };
+  ws.privateRoomId = roomId;
+  privateRooms.set(roomId, room);
+  ws.avatar = profile.avatar || null;
+  ws.playerName = room.ownerName;
+  safeSend(ws, {
+    type: 'private_room:created',
+    roomId,
+    ownerName: room.ownerName,
+    ownerAvatar: room.ownerAvatar,
+    duration,
+    rules,
+    progress: room.ownerProgress,
+  });
+}
+
+async function handlePrivateRoomJoin(ws, request) {
+  if (!ws.uid) {
+    try {
+      ws.uid = await verifyClientAuth(request);
+    } catch (_) {
+      privateRoomError(ws, 'AUTH_REQUIRED', 'Oyuncu oturumu doğrulanamadı.');
+      return;
+    }
+  }
+  const roomId = String(request?.roomId || '').trim();
+  const room = privateRooms.get(roomId);
+  if (!room) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
+  if (room.status !== 'waiting') return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda başlamış veya dolu.');
+  if (room.ownerUid === ws.uid) return privateRoomError(ws, 'OWNER_CANNOT_JOIN', 'Oda sahibin katılamazsın.');
+  if (room.guestUid) return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
+  if (
+    ws.roomId ||
+    ws.privateRoomId ||
+    uidIsAlreadyPlaying(ws.uid) ||
+    [...privateRooms.values()].some((active) =>
+      active.ownerUid === ws.uid || active.guestUid === ws.uid,
+    )
+  ) {
+    return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
+  }
+
+  let profile;
+  let guestProgress;
+  try {
+    profile = await loadPlayerProfile(ws.uid);
+    guestProgress = await checkFriendsDailyLimit(ws.uid);
+  } catch (error) {
+    privateRoomError(
+      ws,
+      error.message === 'FRIENDS_DAILY_LIMIT'
+        ? 'FRIENDS_DAILY_LIMIT'
+        : 'PROFILE_LOAD_FAILED',
+      error.message === 'FRIENDS_DAILY_LIMIT'
+        ? 'Oyuncunun bugünkü arkadaş maç hakkı dolmuş.'
+        : 'Oyuncu profili yüklenemedi.',
+    );
+    return;
+  }
+  if (room.status !== 'waiting' || room.guestUid) {
+    return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
+  }
+  if ([...privateRooms.values()].some((active) =>
+    active.roomId !== roomId &&
+    (active.ownerUid === ws.uid || active.guestUid === ws.uid),
+  )) {
+    return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
+  }
+  room.guestUid = ws.uid;
+  room.guestWs = ws;
+  room.guestName = cleanName(profile.username);
+  room.guestAvatar = profile.avatar || null;
+  room.guestProgress = guestProgress;
+  ws.privateRoomId = roomId;
+  ws.playerName = room.guestName;
+  ws.avatar = room.guestAvatar;
+
+  safeSend(room.ownerWs, {
+    type: 'private_room:player_joined',
+    roomId,
+    guestName: room.guestName,
+    guestAvatar: room.guestAvatar,
+    duration: room.duration,
+    rules: room.rules,
+    progress: room.ownerProgress,
+  });
+  safeSend(ws, {
+    type: 'private_room:joined',
+    roomId,
+    ownerName: room.ownerName,
+    ownerAvatar: room.ownerAvatar,
+    guestName: room.guestName,
+    guestAvatar: room.guestAvatar,
+    duration: room.duration,
+    rules: room.rules,
+    progress: guestProgress,
+  });
+}
+
+async function handlePrivateRoomStart(ws, request) {
+  const roomId = String(request?.roomId || ws.privateRoomId || '').trim();
+  const room = privateRooms.get(roomId);
+  if (!room || room.ownerUid !== ws.uid) {
+    return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
+  }
+  if (room.status !== 'waiting') {
+    return privateRoomError(ws, 'ROOM_NOT_WAITING', 'Oda zaten başlatıldı.');
+  }
+  if (!room.guestUid || !room.guestWs || room.guestWs.readyState !== WebSocket.OPEN) {
+    return privateRoomError(ws, 'PLAYER_NOT_READY', 'Başlatmak için arkadaşının katılmasını bekle.');
+  }
+  try {
+    await checkFriendsDailyLimit(room.ownerUid);
+    await checkFriendsDailyLimit(room.guestUid);
+  } catch (_) {
+    return privateRoomError(ws, 'FRIENDS_DAILY_LIMIT', 'Oyunculardan birinin günlük arkadaş maç hakkı dolmuş.');
+  }
+  startPrivateRoom(room);
+}
+
+async function handlePrivateRoomInvite(ws, request) {
+  const roomId = String(request?.roomId || '').trim();
+  const room = privateRooms.get(roomId);
+  if (!room || room.ownerUid !== ws.uid) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
+  if (room.status !== 'waiting' || room.guestUid) return privateRoomError(ws, 'ROOM_NOT_AVAILABLE', 'Oda artık davet almıyor.');
+
+  let resolved;
+  try {
+    resolved = await resolveUsername(request?.username);
+    if (!resolved) return privateRoomError(ws, 'USER_NOT_FOUND', 'Kullanıcı bulunamadı.');
+    if (resolved.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendini davet edemezsin.');
+    const ownerProfile = await loadPlayerProfile(ws.uid);
+    if (!hasFriend(ownerProfile, resolved.uid)) {
+      return privateRoomError(ws, 'NOT_FRIENDS', 'Önce arkadaşlık isteği gönderip kabul edilmesini bekle.');
+    }
+    if (uidIsAlreadyPlaying(resolved.uid)) return privateRoomError(ws, 'TARGET_IN_MATCH', 'Oyuncu zaten bir maçta.');
+    await checkFriendsDailyLimit(resolved.uid);
+  } catch (error) {
+    return privateRoomError(
+      ws,
+      error.message === 'FRIENDS_DAILY_LIMIT' ? 'FRIENDS_DAILY_LIMIT' : 'USER_LOOKUP_FAILED',
+      error.message === 'FRIENDS_DAILY_LIMIT'
+        ? 'Arkadaşının günlük maç hakkı dolmuş.'
+        : 'Arkadaş oyuncu doğrulanamadı.',
+    );
+  }
+
+  const inviteId = randomUUID();
+  privateInvites.set(inviteId, {
+    inviteId,
+    roomId,
+    senderUid: ws.uid,
+    senderName: room.ownerName,
+    targetUid: resolved.uid,
+    expiresAt: Date.now() + 60 * 1000,
+  });
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.uid === resolved.uid) {
+      safeSend(client, {
+        type: 'private_room:invite_received',
+        inviteId,
+        roomId,
+        inviterName: room.ownerName,
+        duration: room.duration,
+        rules: room.rules,
+        expiresAt: Date.now() + 60 * 1000,
+      });
+    }
+  }
+  safeSend(ws, { type: 'private_room:invite_sent', inviteId, roomId, username: resolved.profile.username });
+}
+
+function handlePrivateRoomAcceptInvite(ws, request) {
+  const invite = privateInvites.get(String(request?.inviteId || ''));
+  if (!invite) return privateRoomError(ws, 'INVITE_INVALID', 'Geçersiz davet.');
+  if (invite.targetUid !== ws.uid) return privateRoomError(ws, 'INVITE_INVALID', 'Bu davet sana ait değil.');
+  if (Date.now() > invite.expiresAt) {
+    privateInvites.delete(invite.inviteId);
+    return privateRoomError(ws, 'INVITE_EXPIRED', 'Davetin süresi doldu.');
+  }
+  privateInvites.delete(invite.inviteId);
+  handlePrivateRoomJoin(ws, { roomId: invite.roomId, uid: ws.uid });
+}
+
+function handlePrivateRoomDeclineInvite(ws, request) {
+  const invite = privateInvites.get(String(request?.inviteId || ''));
+  if (!invite) return;
+  privateInvites.delete(invite.inviteId);
+  const room = privateRooms.get(invite.roomId);
+  if (room?.ownerWs) {
+    safeSend(room.ownerWs, {
+      type: 'private_room:invite_declined',
+      inviteId: invite.inviteId,
+      roomId: invite.roomId,
+    });
+  }
+}
+
+function handlePrivateRoomLeave(ws) {
+  const roomId = ws.privateRoomId;
+  if (!roomId) return;
+  const room = privateRooms.get(roomId);
+  if (!room) return;
+  if (room.ownerUid === ws.uid) {
+    if (room.status === 'waiting') {
+      if (room.guestWs) safeSend(room.guestWs, { type: 'private_room:error', code: 'ROOM_CANCELLED', message: 'Oda sahibi odayı iptal etti.' });
+      privateRooms.delete(roomId);
+      ws.privateRoomId = null;
+    }
+  } else if (room.guestUid === ws.uid && room.status === 'waiting') {
+    room.guestUid = null;
+    room.guestWs = null;
+    room.guestName = null;
+    room.guestAvatar = null;
+    ws.privateRoomId = null;
+    safeSend(room.ownerWs, { type: 'private_room:player_left', roomId });
+  }
+}
+
+async function handleFindMatch(ws, request) {
+  if (ws.roomId || ws.privateRoomId) {
+    safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
+    return;
+  }
+  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
+
+  if (!ws.uid) {
+    try {
+      ws.uid = await verifyClientAuth(request);
+    } catch (err) {
+      safeSend(ws, {
+        type: 'ERROR',
+        code: 'AUTH_REQUIRED',
+        message: 'Oyuncu oturumu doğrulanamadı.',
+      });
+      return;
+    }
+  }
+
+  try {
+    const profile = await loadPlayerProfile(ws.uid);
+    const playerName = cleanName(request?.playerName || profile.username);
+    ws.playerName = playerName;
+    ws.avatar = profile.avatar || null;
+
+    if (!economy.canEnterMatch(profile.coin)) {
+      safeSend(ws, {
+        type: 'INSUFFICIENT_COINS',
+        requiredCoins: MINIMUM_MATCH_BALANCE,
+        currentCoins: profile.coin,
+        message: 'Klasik mod için en az 100 Altın gerekiyor.',
+      });
+      console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${MINIMUM_MATCH_BALANCE})`);
+      return;
+    }
+
+    const uidAlreadyPlaying = [...rooms.values()].some((room) =>
+      Object.values(room.players).some((player) => player.uid === ws.uid),
+    );
+    const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
+    if (uidAlreadyPlaying || uidAlreadyQueued) {
+      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
+      return;
+    }
+
+    if (ws.readyState !== WebSocket.OPEN) return;
+
+    matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
+    safeSend(ws, {
+      type: 'SEARCHING',
+      coin: profile.coin,
+      winStreak: profile.winStreak,
+      leagueTier: profile.leagueTier,
+    });
+    console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
+
+    tryMatch();
+  } catch (err) {
+    console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
+    safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
+  }
+}
+
+function tryMatch() {
+  matchmakingQueue = matchmakingQueue.filter((p) => p.ws && p.ws.readyState === WebSocket.OPEN);
+
+  while (matchmakingQueue.length >= 2) {
+    const pair = intelligence.findBestPair(matchmakingQueue, Date.now());
+    if (!pair) return;
+
+    const highIndex = Math.max(pair.firstIndex, pair.secondIndex);
+    const lowIndex = Math.min(pair.firstIndex, pair.secondIndex);
+
+    const player2 = matchmakingQueue.splice(highIndex, 1)[0];
+    const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
+
+    if (player1 && player2) {
+      createMatchRoom(player1, player2);
+    }
+  }
+}
+
+function createMatchRoom(p1, p2, privateConfig = null) {
+  const roomId = randomUUID().slice(0, 8);
+  const firstPlayer = Math.random() < 0.5 ? p1 : p2;
+  const now = Date.now();
+  const durationMinutes = privateConfig?.duration || 3;
+  const matchDurationMs = privateConfig ? durationMinutes * 60 * 1000 : MATCH_DURATION_MS;
+  const endsAt = now + matchDurationMs + INTRO_DELAY_MS;
+  const deck = createFullDeck(privateConfig?.rules || null);
+
+  const p1Slots = createInitialSlots(deck);
+  const p2Slots = createInitialSlots(deck);
+
+  const roomState = {
+    roomId,
+    matchSource: privateConfig ? 'friends' : 'matchmaking',
+    gameMode: privateConfig ? 'private_room' : 'classic',
+    privateRoomId: privateConfig?.roomId || null,
+    duration: durationMinutes,
+    rules: privateConfig?.rules || null,
+    friendsLevelByUid: privateConfig?.friendsLevelByUid || null,
+    isFriendsContinuation: privateConfig?.isFriendsContinuation === true,
+    deck,
+    discardPile: [],
+    turnPlayerId: firstPlayer.ws.id,
+    startedAt: now,
+    endsAt,
+    turnEndsAt: now + INTRO_DELAY_MS + TURN_DURATION_MS,
+    turnDurationMs: TURN_DURATION_MS,
+    isFinished: false,
+    timer: null,
+    turnTimer: null,
+    players: {
+      [p1.ws.id]: {
+        ws: p1.ws,
+        name: p1.playerName,
+        avatar: p1.profile.avatar || null,
+        profileFrame: p1.profile.profileFrame || 'default',
+        uid: p1.profile.uid || '',
+        docId: p1.profile.docId,
+        startingCoins: Number(p1.profile.coin) || 0,
+        playerSkillRating: p1.profile.playerSkillRating || 1000,
+        careerWinStreak: p1.profile.winStreak || 0,
+        leagueTier: p1.profile.leagueTier || 'BRONZE',
+        heldCard: null,
+        savedSpecialCards: [],
+        pendingFlipCount: 0,
+        specialFromHeld: false,
+        dryStreak: 0,
+        consecutiveHits: 0,
+        placedThisTurn: false,
+        slots: p1Slots,
+      },
+      [p2.ws.id]: {
+        ws: p2.ws,
+        name: p2.playerName,
+        avatar: p2.profile.avatar || null,
+        profileFrame: p2.profile.profileFrame || 'default',
+        uid: p2.profile.uid || '',
+        docId: p2.profile.docId,
+        startingCoins: Number(p2.profile.coin) || 0,
+        playerSkillRating: p2.profile.playerSkillRating || 1000,
+        careerWinStreak: p2.profile.winStreak || 0,
+        leagueTier: p2.profile.leagueTier || 'BRONZE',
+        heldCard: null,
+        savedSpecialCards: [],
+        pendingFlipCount: 0,
+        specialFromHeld: false,
+        dryStreak: 0,
+        consecutiveHits: 0,
+        placedThisTurn: false,
+        slots: p2Slots,
+      },
+    },
+  };
+
+  roomState.timer = setTimeout(() => {
+    handleMatchTimeout(roomId);
+  }, matchDurationMs + INTRO_DELAY_MS);
+
+  scheduleTurnTimer(roomState, INTRO_DELAY_MS);
+
+  p1.ws.roomId = roomId;
+  p2.ws.roomId = roomId;
+  p1.ws.privateRoomId = null;
+  p2.ws.privateRoomId = null;
+  rooms.set(roomId, roomState);
+
+  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
+
+  sendMatchFound(p1.ws, p2.ws, roomState);
+  sendMatchFound(p2.ws, p1.ws, roomState);
+  return roomState;
+}
+
+function startPrivateRoom(room) {
+  if (!room || room.status !== 'waiting') return;
+  room.status = 'starting';
+  const payload = {
+    type: 'private_room:starting',
+    matchSource: 'friends',
+    gameMode: 'private_room',
+    roomId: room.roomId,
+    duration: room.duration,
+    rules: room.rules,
+    ownerName: room.ownerName,
+    guestName: room.guestName,
+  };
+  safeSend(room.ownerWs, payload);
+  safeSend(room.guestWs, payload);
+
+  setTimeout(async () => {
+    if (!privateRooms.has(room.roomId)) return;
+    let ownerProfile;
+    let guestProfile;
+    try {
+      ownerProfile = await loadPlayerProfile(room.ownerUid);
+      guestProfile = await loadPlayerProfile(room.guestUid);
+    } catch (err) {
+      privateRoomError(room.ownerWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
+      privateRoomError(room.guestWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
+      privateRooms.delete(room.roomId);
+      return;
+    }
+    const p1 = {
+      ws: room.ownerWs,
+      playerName: room.ownerName,
+      uid: room.ownerUid,
+      profile: ownerProfile,
+    };
+    const p2 = {
+      ws: room.guestWs,
+      playerName: room.guestName,
+      uid: room.guestUid,
+      profile: guestProfile,
+    };
+    room.status = 'started';
+    const match = createMatchRoom(p1, p2, {
       roomId: room.roomId,
       duration: room.duration,
       rules: room.rules,
-      ownerName: room.ownerName,
-      guestName: room.guestName,
+      friendsLevelByUid: {
+        [room.ownerUid]: room.ownerProgress.level,
+        [room.guestUid]: room.guestProgress?.level || 1,
+      },
+    });
+    privateRooms.delete(room.roomId);
+    const ownerRoomPayload = {
+      ...buildMatchFoundPayload(room.ownerWs, room.guestWs, match),
+      type: 'private_room:started',
+      privateRoomCode: room.roomId,
     };
-    safeSend(room.ownerWs, payload);
-    safeSend(room.guestWs, payload);
+    const guestRoomPayload = {
+      ...buildMatchFoundPayload(room.guestWs, room.ownerWs, match),
+      type: 'private_room:started',
+      privateRoomCode: room.roomId,
+      opponentName: room.ownerName,
+    };
+    safeSend(room.ownerWs, ownerRoomPayload);
+    safeSend(room.guestWs, guestRoomPayload);
+  }, 700);
+}
 
-    setTimeout(async () => {
-      if (!privateRooms.has(room.roomId)) return;
-      let ownerProfile;
-      let guestProfile;
-      try {
-        ownerProfile = await loadPlayerProfile(room.ownerUid);
-        guestProfile = await loadPlayerProfile(room.guestUid);
-      } catch (err) {
-        privateRoomError(room.ownerWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
-        privateRoomError(room.guestWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
-        privateRooms.delete(room.roomId);
+function buildMatchFoundPayload(targetWs, opponentWs, roomState) {
+  const me = roomState.players[targetWs.id];
+  const opp = roomState.players[opponentWs.id];
+  const now = Date.now();
+
+  return {
+    type: 'MATCH_FOUND',
+    roomId: roomState.roomId,
+    matchSource: roomState.matchSource,
+    gameMode: roomState.gameMode,
+    privateRoomId: roomState.privateRoomId,
+    duration: roomState.duration,
+    rules: roomState.rules,
+    yourId: targetWs.id,
+    yourName: me.name,
+    yourAvatar: me.avatar || null,
+    yourFrame: me.profileFrame || 'default',
+    opponentName: opponentWs.playerName,
+    opponentAvatar: opp.avatar || null,
+    opponentFrame: opp.profileFrame || 'default',
+    friendsLevel: roomState.friendsLevelByUid?.[me.uid] || 1,
+    isFriendsContinuation: roomState.isFriendsContinuation === true,
+    isYourTurn: roomState.turnPlayerId === targetWs.id,
+    remainingMs: Math.max(0, roomState.endsAt - now),
+    turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),
+    turnDurationMs: TURN_DURATION_MS,
+    deckCount: roomState.deck.length,
+    slotCount: SLOT_COUNT,
+    coin: me.startingCoins,
+    yourWinStreak: me.careerWinStreak,
+    yourLeagueTier: me.leagueTier,
+    yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
+    opponentSlots: opp.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
+  };
+}
+
+function sendMatchFound(targetWs, opponentWs, roomState) {
+  safeSend(targetWs, buildMatchFoundPayload(targetWs, opponentWs, roomState));
+}
+
+function handleMatchTimeout(roomId) {
+  const room = rooms.get(roomId);
+  if (!room || room.isFinished) return;
+
+  const [p1Id, p2Id] = Object.keys(room.players);
+  const p1Open = room.players[p1Id].slots.filter((s) => s.revealed).length;
+  const p2Open = room.players[p2Id].slots.filter((s) => s.revealed).length;
+
+  let winnerId = null;
+  if (p1Open > p2Open) {
+    winnerId = p1Id;
+  } else if (p2Open > p1Open) {
+    winnerId = p2Id;
+  }
+
+  finishMatch(room, winnerId, 'TIME_UP');
+}
+
+function handleGameAction(ws, data) {
+  const room = rooms.get(ws.roomId);
+  if (!room || room.isFinished) return;
+
+  if (room.turnPlayerId !== ws.id) {
+    safeSend(ws, {
+      type: 'INVALID_MOVE',
+      code: 'NOT_YOUR_TURN',
+      message: 'Sıra sende değil.',
+    });
+    return;
+  }
+
+  const player = room.players[ws.id];
+  const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
+  const opponent = room.players[opponentId];
+  if (!player || !opponent) return;
+
+  if (player.pendingFlipCount > 0 && data.action !== 'FLIP_OPPONENT_SLOT') {
+    safeSend(ws, {
+      type: 'INVALID_MOVE',
+      code: 'MUST_SELECT_OPPONENT_CARD',
+      message: `Önce rakibin ${player.pendingFlipCount} açık kartını seçmelisin!`,
+    });
+    return;
+  }
+
+  switch (data.action) {
+    case 'DRAW_CARD': {
+      if (player.heldCard !== null) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'ALREADY_HOLDING_CARD',
+          message: 'Önce elindeki kartı tamamlamalısın.',
+        });
         return;
       }
-      const p1 = {
-        ws: room.ownerWs,
-        playerName: room.ownerName,
-        uid: room.ownerUid,
-        profile: ownerProfile,
-      };
-      const p2 = {
-        ws: room.guestWs,
-        playerName: room.guestName,
-        uid: room.guestUid,
-        profile: guestProfile,
-      };
-      room.status = 'started';
-      const match = createMatchRoom(p1, p2, {
-        roomId: room.roomId,
-        duration: room.duration,
-        rules: room.rules,
-        friendsLevelByUid: {
-          [room.ownerUid]: room.ownerProgress.level,
-          [room.guestUid]: room.guestProgress?.level || 1,
-        },
+
+      const drawnCard = drawRandomCard(room);
+      player.heldCard = drawnCard;
+      player.placedThisTurn = false;
+      console.log(`[DRAW] ${player.name} çekti: ${drawnCard.type} ${drawnCard.color} ${drawnCard.value} | Kalan: ${room.deck.length}`);
+
+      broadcastRoomState(room, {
+        kind: 'CARD_DRAWN',
+        actorId: ws.id,
+        card: drawnCard,
       });
-      privateRooms.delete(room.roomId);
-      const ownerRoomPayload = {
-        ...buildMatchFoundPayload(room.ownerWs, room.guestWs, match),
-        type: 'private_room:started',
-        privateRoomCode: room.roomId,
-      };
-      const guestRoomPayload = {
-        ...buildMatchFoundPayload(room.guestWs, room.ownerWs, match),
-        type: 'private_room:started',
-        privateRoomCode: room.roomId,
-        opponentName: room.ownerName,
-      };
-      safeSend(room.ownerWs, ownerRoomPayload);
-      safeSend(room.guestWs, guestRoomPayload);
-    }, 700);
-  }
-
-  function buildMatchFoundPayload(targetWs, opponentWs, roomState) {
-    const me = roomState.players[targetWs.id];
-    const opp = roomState.players[opponentWs.id];
-    const now = Date.now();
-
-    return {
-      type: 'MATCH_FOUND',
-      roomId: roomState.roomId,
-      matchSource: roomState.matchSource,
-      gameMode: roomState.gameMode,
-      privateRoomId: roomState.privateRoomId,
-      duration: roomState.duration,
-      rules: roomState.rules,
-      yourId: targetWs.id,
-      yourName: me.name,
-      yourAvatar: me.avatar || null,
-      yourFrame: me.profileFrame || 'default',
-      opponentName: opponentWs.playerName,
-      opponentAvatar: opp.avatar || null,
-      opponentFrame: opp.profileFrame || 'default',
-      friendsLevel: roomState.friendsLevelByUid?.[me.uid] || 1,
-      isFriendsContinuation: roomState.isFriendsContinuation === true,
-      isYourTurn: roomState.turnPlayerId === targetWs.id,
-      remainingMs: Math.max(0, roomState.endsAt - now),
-      turnRemainingMs: Math.max(0, roomState.turnEndsAt - now),
-      turnDurationMs: TURN_DURATION_MS,
-      deckCount: roomState.deck.length,
-      slotCount: SLOT_COUNT,
-      coin: me.startingCoins,
-      yourWinStreak: me.careerWinStreak,
-      yourLeagueTier: me.leagueTier,
-      yourSlots: me.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
-      opponentSlots: opp.slots.map((s) => ({ slotIndex: s.slotIndex, revealed: false, card: null })),
-    };
-  }
-
-  function sendMatchFound(targetWs, opponentWs, roomState) {
-    safeSend(targetWs, buildMatchFoundPayload(targetWs, opponentWs, roomState));
-  }
-
-  function handleMatchTimeout(roomId) {
-    const room = rooms.get(roomId);
-    if (!room || room.isFinished) return;
-
-    const [p1Id, p2Id] = Object.keys(room.players);
-    const p1Open = room.players[p1Id].slots.filter((s) => s.revealed).length;
-    const p2Open = room.players[p2Id].slots.filter((s) => s.revealed).length;
-
-    let winnerId = null;
-    if (p1Open > p2Open) {
-      winnerId = p1Id;
-    } else if (p2Open > p1Open) {
-      winnerId = p2Id;
+      break;
     }
 
-    finishMatch(room, winnerId, 'TIME_UP');
-  }
-
-  function handleGameAction(ws, data) {
-    const room = rooms.get(ws.roomId);
-    if (!room || room.isFinished) return;
-
-    if (room.turnPlayerId !== ws.id) {
-      safeSend(ws, {
-        type: 'INVALID_MOVE',
-        code: 'NOT_YOUR_TURN',
-        message: 'Sıra sende değil.',
-      });
-      return;
-    }
-
-    const player = room.players[ws.id];
-    const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
-    const opponent = room.players[opponentId];
-    if (!player || !opponent) return;
-
-    if (player.pendingFlipCount > 0 && data.action !== 'FLIP_OPPONENT_SLOT') {
-      safeSend(ws, {
-        type: 'INVALID_MOVE',
-        code: 'MUST_SELECT_OPPONENT_CARD',
-        message: `Önce rakibin ${player.pendingFlipCount} açık kartını seçmelisin!`,
-      });
-      return;
-    }
-
-    switch (data.action) {
-      case 'DRAW_CARD': {
-        if (player.heldCard !== null) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'ALREADY_HOLDING_CARD',
-            message: 'Önce elindeki kartı tamamlamalısın.',
-          });
-          return;
-        }
-
-        const drawnCard = drawRandomCard(room);
-        player.heldCard = drawnCard;
-        player.placedThisTurn = false;
-        console.log(`[DRAW] ${player.name} çekti: ${drawnCard.type} ${drawnCard.color} ${drawnCard.value} | Kalan: ${room.deck.length}`);
-
-        broadcastRoomState(room, {
-          kind: 'CARD_DRAWN',
-          actorId: ws.id,
-          card: drawnCard,
+    case 'KEEP_SPECIAL_CARD': {
+      const held = player.heldCard;
+      if (!isSpecialCard(held)) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NOT_SPECIAL_CARD',
+          message: 'Sadece +1 ve +2 kartları elde tutulabilir.',
         });
-        break;
+        return;
       }
 
-      case 'KEEP_SPECIAL_CARD': {
-        const held = player.heldCard;
-        if (!isSpecialCard(held)) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'NOT_SPECIAL_CARD',
-            message: 'Sadece +1 ve +2 kartları elde tutulabilir.',
-          });
-          return;
-        }
-
-        if (!Array.isArray(player.savedSpecialCards)) {
-          player.savedSpecialCards = [];
-        }
-
-        if (player.savedSpecialCards.length >= 5) {
-          const oldest = player.savedSpecialCards.shift();
-          if (oldest) {
-            room.deck.push(oldest);
-            shuffleArray(room.deck);
-          }
-        }
-
-        player.savedSpecialCards.push(held);
-        player.heldCard = null;
-        player.placedThisTurn = false;
-        player.consecutiveHits = 0;
-
-        room.turnPlayerId = opponentId;
-        scheduleTurnTimer(room, 0);
-
-        console.log(`[KEEP] ${player.name} ${held.type} kartını elde tuttu (Toplam: ${player.savedSpecialCards.length}) -> Sıra ${opponent.name}'e geçti.`);
-
-        broadcastRoomState(room, {
-          kind: 'SPECIAL_KEPT',
-          actorId: ws.id,
-          card: held,
-          nextTurnPlayerId: opponentId,
-        });
-        break;
+      if (!Array.isArray(player.savedSpecialCards)) {
+        player.savedSpecialCards = [];
       }
 
-      case 'ACTIVATE_SPECIAL_CARD': {
-        const source = data.source === 'SAVED' ? 'SAVED' : 'HELD';
-        const savedList = player.savedSpecialCards || [];
-        const cardIndex = Number.isInteger(Number(data.cardIndex))
-          ? Number(data.cardIndex)
-          : savedList.length - 1;
-
-        const card = source === 'SAVED'
-          ? savedList[cardIndex]
-          : player.heldCard;
-
-        if (!isSpecialCard(card)) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'NO_SPECIAL_CARD',
-            message: 'Kullanılacak +1 veya +2 kartın yok.',
-          });
-          return;
-        }
-
-        if (source === 'SAVED' && player.heldCard !== null) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'RESOLVE_HELD_FIRST',
-            message: 'Önce ortadaki açık kartını oyna.',
-          });
-          return;
-        }
-
-        const oppOpenCount = opponent.slots.filter((s) => s.revealed).length;
-        if (oppOpenCount === 0) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'NO_OPPONENT_OPEN_CARDS',
-            message: 'Rakibin kapatılacak açık kartı yok!',
-          });
-          return;
-        }
-
-        const neededFlips = card.type === 'PLUS_TWO' ? 2 : 1;
-        const actualFlips = Math.min(neededFlips, oppOpenCount);
-
-        if (source === 'SAVED') {
-          player.savedSpecialCards.splice(cardIndex, 1);
-          player.specialFromHeld = false;
-        } else {
-          player.heldCard = null;
-          player.specialFromHeld = true;
-        }
-
-        room.deck.push(card);
-        shuffleArray(room.deck);
-
-        player.pendingFlipCount = actualFlips;
-        console.log(`[SPECIAL] ${player.name} ${card.type} (${card.color}) oynadı! Kapatılacak kart: ${actualFlips}`);
-
-        broadcastRoomState(room, {
-          kind: 'SPECIAL_ACTIVATED',
-          actorId: ws.id,
-          card,
-          remainingFlips: actualFlips,
-        });
-        break;
-      }
-
-      case 'FLIP_OPPONENT_SLOT': {
-        if ((player.pendingFlipCount || 0) <= 0) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'NO_PENDING_FLIP',
-            message: 'Şu an rakip kartı seçme hakkın yok.',
-          });
-          return;
-        }
-
-        const targetSlotIndex = Number(data.slotIndex);
-        if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'INVALID_SLOT',
-            message: 'Geçersiz kart yuvası.',
-          });
-          return;
-        }
-
-        const targetSlot = opponent.slots[targetSlotIndex - 1];
-        if (!targetSlot || !targetSlot.revealed) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'SLOT_ALREADY_CLOSED',
-            message: 'Bu kart zaten kapalı, açık bir kart seç!',
-          });
-          return;
-        }
-
-        if (targetSlot.card) {
-          room.deck.push(targetSlot.card);
+      if (player.savedSpecialCards.length >= 5) {
+        const oldest = player.savedSpecialCards.shift();
+        if (oldest) {
+          room.deck.push(oldest);
           shuffleArray(room.deck);
         }
-
-        targetSlot.revealed = false;
-        player.pendingFlipCount -= 1;
-
-        const remainingOppOpen = opponent.slots.filter((s) => s.revealed).length;
-        if (remainingOppOpen === 0) {
-          player.pendingFlipCount = 0;
-        }
-
-        console.log(`[FLIP] ${player.name}, ${opponent.name}'in ${targetSlotIndex}. kartını kapattı. Kalan seçim: ${player.pendingFlipCount}`);
-
-        if (player.pendingFlipCount === 0 && player.specialFromHeld) {
-          player.specialFromHeld = false;
-          player.consecutiveHits = 0;
-          room.turnPlayerId = opponentId;
-          scheduleTurnTimer(room, 0);
-        }
-
-        broadcastRoomState(room, {
-          kind: 'OPPONENT_CARD_FLIPPED',
-          actorId: ws.id,
-          targetPlayerId: opponentId,
-          slotIndex: targetSlotIndex,
-          remainingFlips: player.pendingFlipCount,
-        });
-        break;
       }
 
-      case 'PLACE_CARD': {
-        const held = player.heldCard;
-        if (!held) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'NO_HELD_CARD',
-            message: 'Önce desteden kart çekmelisin.',
-          });
-          return;
-        }
+      player.savedSpecialCards.push(held);
+      player.heldCard = null;
+      player.placedThisTurn = false;
+      player.consecutiveHits = 0;
 
-        if (held.type !== 'NUMBER') {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'SPECIAL_CANNOT_BE_PLACED',
-            message: '+1 ve +2 kartları yuvaya konmaz; kullan veya elde tut.',
-          });
-          return;
-        }
+      room.turnPlayerId = opponentId;
+      scheduleTurnTimer(room, 0);
 
-        const targetSlotIndex = Number(data.slotIndex);
-        if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'INVALID_SLOT',
-            message: 'Geçersiz kart yuvası.',
-          });
-          return;
-        }
+      console.log(`[KEEP] ${player.name} ${held.type} kartını elde tuttu (Toplam: ${player.savedSpecialCards.length}) -> Sıra ${opponent.name}'e geçti.`);
 
-        if (held.value < 1 || held.value > SLOT_COUNT) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'MUST_DISCARD_CARD',
-            message: 'Bu kart yuvaya konamaz, kenara atmalısın.',
-          });
-          return;
-        }
+      broadcastRoomState(room, {
+        kind: 'SPECIAL_KEPT',
+        actorId: ws.id,
+        card: held,
+        nextTurnPlayerId: opponentId,
+      });
+      break;
+    }
 
-        if (targetSlotIndex !== held.value) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'WRONG_SLOT',
-            expectedSlot: held.value,
-            message: `Bu kart sadece ${held.value}. yuvaya konabilir.`,
-          });
-          return;
-        }
+    case 'ACTIVATE_SPECIAL_CARD': {
+      const source = data.source === 'SAVED' ? 'SAVED' : 'HELD';
+      const savedList = player.savedSpecialCards || [];
+      const cardIndex = Number.isInteger(Number(data.cardIndex))
+        ? Number(data.cardIndex)
+        : savedList.length - 1;
 
-        const slot = player.slots[targetSlotIndex - 1];
-        if (slot.revealed) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'SLOT_ALREADY_OPEN',
-            message: 'Bu yuva zaten açık, kartı kenara atmalısın.',
-          });
-          return;
-        }
+      const card = source === 'SAVED'
+        ? savedList[cardIndex]
+        : player.heldCard;
 
-        const revealedUnderneathCard = slot.card;
-        slot.card = held;
-        slot.revealed = true;
-        player.heldCard = revealedUnderneathCard;
-        player.placedThisTurn = true;
-        player.dryStreak = 0;
-        player.consecutiveHits = (player.consecutiveHits || 0) + 1;
+      if (!isSpecialCard(card)) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NO_SPECIAL_CARD',
+          message: 'Kullanılacak +1 veya +2 kartın yok.',
+        });
+        return;
+      }
 
-        const allOpened = player.slots.every((s) => s.revealed);
-        if (allOpened) {
-          player.heldCard = null;
-          broadcastRoomState(room, {
-            kind: 'CARD_PLACED',
-            actorId: ws.id,
-            slotIndex: targetSlotIndex,
-            placedCard: held,
-            revealedCard: null,
-          });
-          finishMatch(room, ws.id, 'ALL_SLOTS_OPENED');
-          return;
-        }
+      if (source === 'SAVED' && player.heldCard !== null) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'RESOLVE_HELD_FIRST',
+          message: 'Önce ortadaki açık kartını oyna.',
+        });
+        return;
+      }
 
+      const oppOpenCount = opponent.slots.filter((s) => s.revealed).length;
+      if (oppOpenCount === 0) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NO_OPPONENT_OPEN_CARDS',
+          message: 'Rakibin kapatılacak açık kartı yok!',
+        });
+        return;
+      }
+
+      const neededFlips = card.type === 'PLUS_TWO' ? 2 : 1;
+      const actualFlips = Math.min(neededFlips, oppOpenCount);
+
+      if (source === 'SAVED') {
+        player.savedSpecialCards.splice(cardIndex, 1);
+        player.specialFromHeld = false;
+      } else {
+        player.heldCard = null;
+        player.specialFromHeld = true;
+      }
+
+      room.deck.push(card);
+      shuffleArray(room.deck);
+
+      player.pendingFlipCount = actualFlips;
+      console.log(`[SPECIAL] ${player.name} ${card.type} (${card.color}) oynadı! Kapatılacak kart: ${actualFlips}`);
+
+      broadcastRoomState(room, {
+        kind: 'SPECIAL_ACTIVATED',
+        actorId: ws.id,
+        card,
+        remainingFlips: actualFlips,
+      });
+      break;
+    }
+
+    case 'FLIP_OPPONENT_SLOT': {
+      if ((player.pendingFlipCount || 0) <= 0) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NO_PENDING_FLIP',
+          message: 'Şu an rakip kartı seçme hakkın yok.',
+        });
+        return;
+      }
+
+      const targetSlotIndex = Number(data.slotIndex);
+      if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'INVALID_SLOT',
+          message: 'Geçersiz kart yuvası.',
+        });
+        return;
+      }
+
+      const targetSlot = opponent.slots[targetSlotIndex - 1];
+      if (!targetSlot || !targetSlot.revealed) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'SLOT_ALREADY_CLOSED',
+          message: 'Bu kart zaten kapalı, açık bir kart seç!',
+        });
+        return;
+      }
+
+      if (targetSlot.card) {
+        room.deck.push(targetSlot.card);
+        shuffleArray(room.deck);
+      }
+
+      targetSlot.revealed = false;
+      player.pendingFlipCount -= 1;
+
+      const remainingOppOpen = opponent.slots.filter((s) => s.revealed).length;
+      if (remainingOppOpen === 0) {
+        player.pendingFlipCount = 0;
+      }
+
+      console.log(`[FLIP] ${player.name}, ${opponent.name}'in ${targetSlotIndex}. kartını kapattı. Kalan seçim: ${player.pendingFlipCount}`);
+
+      if (player.pendingFlipCount === 0 && player.specialFromHeld) {
+        player.specialFromHeld = false;
+        player.consecutiveHits = 0;
+        room.turnPlayerId = opponentId;
         scheduleTurnTimer(room, 0);
+      }
 
+      broadcastRoomState(room, {
+        kind: 'OPPONENT_CARD_FLIPPED',
+        actorId: ws.id,
+        targetPlayerId: opponentId,
+        slotIndex: targetSlotIndex,
+        remainingFlips: player.pendingFlipCount,
+      });
+      break;
+    }
+
+    case 'PLACE_CARD': {
+      const held = player.heldCard;
+      if (!held) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NO_HELD_CARD',
+          message: 'Önce desteden kart çekmelisin.',
+        });
+        return;
+      }
+
+      if (held.type !== 'NUMBER') {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'SPECIAL_CANNOT_BE_PLACED',
+          message: '+1 ve +2 kartları yuvaya konmaz; kullan veya elde tut.',
+        });
+        return;
+      }
+
+      const targetSlotIndex = Number(data.slotIndex);
+      if (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 1 || targetSlotIndex > SLOT_COUNT) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'INVALID_SLOT',
+          message: 'Geçersiz kart yuvası.',
+        });
+        return;
+      }
+
+      if (held.value < 1 || held.value > SLOT_COUNT) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'MUST_DISCARD_CARD',
+          message: 'Bu kart yuvaya konamaz, kenara atmalısın.',
+        });
+        return;
+      }
+
+      if (targetSlotIndex !== held.value) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'WRONG_SLOT',
+          expectedSlot: held.value,
+          message: `Bu kart sadece ${held.value}. yuvaya konabilir.`,
+        });
+        return;
+      }
+
+      const slot = player.slots[targetSlotIndex - 1];
+      if (slot.revealed) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'SLOT_ALREADY_OPEN',
+          message: 'Bu yuva zaten açık, kartı kenara atmalısın.',
+        });
+        return;
+      }
+
+      const revealedUnderneathCard = slot.card;
+      slot.card = held;
+      slot.revealed = true;
+      player.heldCard = revealedUnderneathCard;
+      player.placedThisTurn = true;
+      player.dryStreak = 0;
+      player.consecutiveHits = (player.consecutiveHits || 0) + 1;
+
+      const allOpened = player.slots.every((s) => s.revealed);
+      if (allOpened) {
+        player.heldCard = null;
         broadcastRoomState(room, {
           kind: 'CARD_PLACED',
           actorId: ws.id,
           slotIndex: targetSlotIndex,
           placedCard: held,
-          revealedCard: revealedUnderneathCard,
+          revealedCard: null,
         });
-        break;
+        finishMatch(room, ws.id, 'ALL_SLOTS_OPENED');
+        return;
       }
 
-      case 'DISCARD_CARD': {
-        const held = player.heldCard;
-        if (!held) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'NO_HELD_CARD',
-            message: 'Atılacak bir kartın yok.',
-          });
-          return;
-        }
+      scheduleTurnTimer(room, 0);
 
-        if (isSpecialCard(held)) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'SPECIAL_CANNOT_DISCARD',
-            message: '+1 veya +2 kartını kullanabilir ya da elde tutabilirsin.',
-          });
-          return;
-        }
+      broadcastRoomState(room, {
+        kind: 'CARD_PLACED',
+        actorId: ws.id,
+        slotIndex: targetSlotIndex,
+        placedCard: held,
+        revealedCard: revealedUnderneathCard,
+      });
+      break;
+    }
 
-        if (canPlaceCard(player, held)) {
-          safeSend(ws, {
-            type: 'INVALID_MOVE',
-            code: 'MUST_PLACE_IN_MATCHING_SLOT',
-            expectedSlot: held.value,
-            message: `Önce bu kartı ${held.value}. yuvaya yerleştirmelisin.`,
-          });
-          return;
-        }
-
-        if (!player.placedThisTurn) {
-          player.dryStreak = (player.dryStreak || 0) + 1;
-          player.consecutiveHits = 0;
-        } else {
-          player.dryStreak = 0;
-        }
-        player.placedThisTurn = false;
-
-        room.discardPile.push(held);
-        player.heldCard = null;
-        room.turnPlayerId = opponentId;
-
-        scheduleTurnTimer(room, 0);
-
-        broadcastRoomState(room, {
-          kind: 'CARD_DISCARDED',
-          actorId: ws.id,
-          card: held,
-          nextTurnPlayerId: opponentId,
+    case 'DISCARD_CARD': {
+      const held = player.heldCard;
+      if (!held) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NO_HELD_CARD',
+          message: 'Atılacak bir kartın yok.',
         });
-        break;
+        return;
       }
+
+      if (isSpecialCard(held)) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'SPECIAL_CANNOT_DISCARD',
+          message: '+1 veya +2 kartını kullanabilir ya da elde tutabilirsin.',
+        });
+        return;
+      }
+
+      if (canPlaceCard(player, held)) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'MUST_PLACE_IN_MATCHING_SLOT',
+          expectedSlot: held.value,
+          message: `Önce bu kartı ${held.value}. yuvaya yerleştirmelisin.`,
+        });
+        return;
+      }
+
+      if (!player.placedThisTurn) {
+        player.dryStreak = (player.dryStreak || 0) + 1;
+        player.consecutiveHits = 0;
+      } else {
+        player.dryStreak = 0;
+      }
+      player.placedThisTurn = false;
+
+      room.discardPile.push(held);
+      player.heldCard = null;
+      room.turnPlayerId = opponentId;
+
+      scheduleTurnTimer(room, 0);
+
+      broadcastRoomState(room, {
+        kind: 'CARD_DISCARDED',
+        actorId: ws.id,
+        card: held,
+        nextTurnPlayerId: opponentId,
+      });
+      break;
     }
   }
+}
 
-  function removeFromQueue(ws) {
-    matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
+function removeFromQueue(ws) {
+  matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
+}
+
+function handleDisconnectInRoom(ws) {
+  if (!ws.roomId) return;
+
+  const room = rooms.get(ws.roomId);
+  ws.roomId = null;
+  if (!room || room.isFinished) return;
+
+  const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
+  if (opponentId) {
+    finishMatch(room, opponentId, 'OPPONENT_LEFT');
+  } else {
+    if (room.timer) clearTimeout(room.timer);
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    rooms.delete(room.roomId);
   }
-
-  function handleDisconnectInRoom(ws) {
-    if (!ws.roomId) return;
-
-    const room = rooms.get(ws.roomId);
-    ws.roomId = null;
-    if (!room || room.isFinished) return;
-
-    const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
-    if (opponentId) {
-      finishMatch(room, opponentId, 'OPPONENT_LEFT');
-    } else {
-      if (room.timer) clearTimeout(room.timer);
-      if (room.turnTimer) clearTimeout(room.turnTimer);
-      rooms.delete(room.roomId);
-    }
-  }
+}

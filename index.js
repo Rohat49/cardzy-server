@@ -42,6 +42,17 @@ const AD_POLICY_CONFIG = Object.freeze({
   maximumRewardedAdsPerSession: Number(process.env.AD_MAX_REWARDED_PER_SESSION) || intelligence.DEFAULT_AD_CONFIG.maximumRewardedAdsPerSession,
 });
 
+// --- REKLAMLA ALTIN (KURPİYER) AYARLARI ---
+// Altın < 1000          -> günde 2 reklam hakkı
+// 1000 <= altın < 10000 -> günde 1 reklam hakkı
+// Altın >= 10000        -> hak yok
+const AD_GOLD_REWARD = Number(process.env.AD_GOLD_REWARD) || 500; // reklam başına verilen altın
+const AD_GOLD_LOW_THRESHOLD = 1000;
+const AD_GOLD_HIGH_THRESHOLD = 10000;
+const AD_GOLD_LIMIT_LOW = 2;
+const AD_GOLD_LIMIT_MID = 1;
+const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
+
 // --- HAFTALIK ALTIN LİG TABLOSU ---
 const LEAGUES = [
   { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
@@ -429,12 +440,195 @@ async function unchangedMatchEconomy(room) {
   return result;
 }
 
+// ===========================================================================
+// KURPİYER: REKLAMLA ALTIN SİSTEMİ (sunucu tarafı kontrol)
+// ===========================================================================
+
+// Günlük hak sayacı Türkiye saatine (UTC+3) göre sıfırlanır.
+function turkeyDateKey(nowMs = Date.now()) {
+  return new Date(nowMs + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function dailyAdLimitForCoins(coin) {
+  if (coin < AD_GOLD_LOW_THRESHOLD) return AD_GOLD_LIMIT_LOW;
+  if (coin < AD_GOLD_HIGH_THRESHOLD) return AD_GOLD_LIMIT_MID;
+  return 0;
+}
+
+async function readAdGoldState(uid) {
+  const today = turkeyDateKey();
+  const profile = await loadPlayerProfile(uid);
+  let raw = profile;
+  if (db) {
+    const snap = await db.collection('users').doc(profile.docId).get();
+    raw = snap.data() || {};
+  }
+  const coin = Math.max(0, Number(raw.coin) || 0);
+  const limit = dailyAdLimitForCoins(coin);
+  const used = raw.adGoldDate === today
+    ? Math.max(0, Number(raw.adGoldCount) || 0)
+    : 0;
+  return { coin, limit, used, today };
+}
+
+async function getAdGoldOffer(uid) {
+  const state = await readAdGoldState(uid);
+  const remaining = Math.max(0, state.limit - state.used);
+  return {
+    eligible: remaining > 0 && !uidIsAlreadyPlaying(uid),
+    coin: state.coin,
+    dailyLimit: state.limit,
+    usedToday: state.used,
+    remaining,
+    reward: AD_GOLD_REWARD,
+  };
+}
+
+async function claimAdGoldReward(uid) {
+  if (uidIsAlreadyPlaying(uid)) throw new Error('AD_REWARD_IN_MATCH');
+  const now = Date.now();
+  const today = turkeyDateKey(now);
+
+  if (!db) {
+    const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
+    const coin = Math.max(0, Number(profile.coin) || 0);
+    const limit = dailyAdLimitForCoins(coin);
+    const used = profile.adGoldDate === today
+      ? Math.max(0, Number(profile.adGoldCount) || 0)
+      : 0;
+    if (limit <= 0) throw new Error('AD_REWARD_NOT_ELIGIBLE');
+    if (used >= limit) throw new Error('AD_REWARD_LIMIT');
+    if (now - (Number(profile.adGoldLastMs) || 0) < AD_GOLD_MIN_INTERVAL_MS) {
+      throw new Error('AD_REWARD_TOO_FAST');
+    }
+    profile.coin = coin + AD_GOLD_REWARD;
+    profile.adGoldDate = today;
+    profile.adGoldCount = used + 1;
+    profile.adGoldLastMs = now;
+    memoryUserStore.set(uid, profile);
+    return {
+      reward: AD_GOLD_REWARD,
+      currentCoins: profile.coin,
+      remaining: Math.max(0, limit - (used + 1)),
+    };
+  }
+
+  const profile = await loadPlayerProfile(uid);
+  const ref = db.collection('users').doc(profile.docId);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.data();
+    if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+
+    const coin = Math.max(0, Number(data.coin) || 0);
+    const limit = dailyAdLimitForCoins(coin);
+    const used = data.adGoldDate === today
+      ? Math.max(0, Number(data.adGoldCount) || 0)
+      : 0;
+
+    if (limit <= 0) throw new Error('AD_REWARD_NOT_ELIGIBLE');
+    if (used >= limit) throw new Error('AD_REWARD_LIMIT');
+    if (now - (Number(data.adGoldLastMs) || 0) < AD_GOLD_MIN_INTERVAL_MS) {
+      throw new Error('AD_REWARD_TOO_FAST');
+    }
+
+    const nextCoins = coin + AD_GOLD_REWARD;
+    tx.set(ref, {
+      coin: nextCoins,
+      adGoldDate: today,
+      adGoldCount: used + 1,
+      adGoldLastMs: now,
+      lastAdGoldAt: ServerTimestamp(),
+    }, { merge: true });
+
+    return {
+      reward: AD_GOLD_REWARD,
+      currentCoins: nextCoins,
+      remaining: Math.max(0, limit - (used + 1)),
+    };
+  });
+}
+
+const AD_ERROR_MESSAGES = {
+  AD_REWARD_NOT_ELIGIBLE: 'Şu an reklam ödülü için uygun değilsin.',
+  AD_REWARD_LIMIT: 'Bugünkü reklam hakkın doldu.',
+  AD_REWARD_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
+  AD_REWARD_IN_MATCH: 'Maç sırasında ödül alınamaz.',
+};
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+async function authenticateHttpRequest(req) {
+  const header = String(req.headers['authorization'] || '');
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) throw new Error('AUTH_REQUIRED');
+  if (!authReady || !firebaseAuth) throw new Error('AUTH_UNAVAILABLE');
+  const decoded = await firebaseAuth.verifyIdToken(match[1].trim());
+  return decoded.uid;
+}
+
+async function handleAdHttp(req, res, path) {
+  let uid;
+  try {
+    uid = await authenticateHttpRequest(req);
+  } catch (err) {
+    console.warn(`[AD HTTP] Kimlik doğrulanamadı: ${err.message}`);
+    sendJson(res, 401, {
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Oturum doğrulanamadı.',
+    });
+    return;
+  }
+
+  try {
+    if (path === '/ad-offer') {
+      const offer = await getAdGoldOffer(uid);
+      sendJson(res, 200, { ok: true, ...offer });
+      return;
+    }
+
+    const result = await claimAdGoldReward(uid);
+    console.log(`[📺 REKLAM ÖDÜLÜ] ${uid} +${result.reward} altın -> ${result.currentCoins} (kalan hak: ${result.remaining})`);
+    sendJson(res, 200, { ok: true, ...result });
+  } catch (err) {
+    const known = AD_ERROR_MESSAGES[err.message];
+    if (known) {
+      sendJson(res, 409, { ok: false, code: err.message, message: known });
+      return;
+    }
+    console.error(`[AD HTTP] Hata (${path}, ${uid}): ${err.message}`);
+    sendJson(res, 500, {
+      ok: false,
+      code: 'SERVER_ERROR',
+      message: 'Sunucu hatası, tekrar dene.',
+    });
+  }
+}
+
 const server = http.createServer((req, res) => {
-  if (req.url === '/' || req.url === '/health') {
+  const path = (req.url || '').split('?')[0];
+
+  if (path === '/' || path === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
     return;
   }
+
+  if (path === '/ad-offer' && req.method === 'GET') {
+    handleAdHttp(req, res, path);
+    return;
+  }
+
+  if (path === '/ad-reward' && req.method === 'POST') {
+    handleAdHttp(req, res, path);
+    return;
+  }
+
   res.writeHead(404);
   res.end();
 });

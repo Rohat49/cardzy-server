@@ -46,7 +46,8 @@ const AD_POLICY_CONFIG = Object.freeze({
 // Altın < 1000          -> günde 2 reklam hakkı
 // 1000 <= altın < 10000 -> günde 1 reklam hakkı
 // Altın >= 10000        -> hak yok
-const AD_GOLD_REWARD = Number(process.env.AD_GOLD_REWARD) || 150; // reklam başına verilen altınconst AD_GOLD_LOW_THRESHOLD = 1000;
+const AD_GOLD_REWARD = Number(process.env.AD_GOLD_REWARD) || 150; // reklam başına verilen altın
+const AD_GOLD_LOW_THRESHOLD = 1000;
 const AD_GOLD_HIGH_THRESHOLD = 10000;
 const AD_GOLD_LIMIT_LOW = 2;
 const AD_GOLD_LIMIT_MID = 1;

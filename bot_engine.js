@@ -1,239 +1,654 @@
 'use strict';
 
-const { randomUUID } = require('crypto');
+/**
+ * CARDZY BOT SİSTEMİ
+ *
+ * - Botlar Firestore'da `bots` koleksiyonunda tutulur (`users` koleksiyonuna ASLA yazılmaz).
+ *   Böylece lig sıralaması, arkadaş arama, kullanıcı adı indeksi gibi `users` sorgularını etkilemez.
+ * - Bot, oyun odasında gerçek bir oyuncu gibi (sahte bir websocket nesnesiyle) yer alır ve
+ *   hamlelerini sunucudaki handleGameAction üzerinden yapar. Yani kurallara kesinlikle uyar.
+ * - Gerçek oyuncu kuyrukta belli bir süre (7-16 sn) rakip bulamazsa, kendi ligine ve
+ *   seviyesine yakın bir bot eşleştirilir.
+ * - Zorluk: botun liginden gelir; oyuncunun son seri sonuçlarına göre hafifçe ayarlanır.
+ */
 
-// Gerçekçi Türk & Global oyuncu isim havuzu
-const BOT_NAMES = [
-  'EmreK', 'Zeynep_34', 'KaanBey', 'Mertcan', 'ElifNur', 'Burak06',
-  'Selinay', 'Arda_TR', 'Denizhan', 'EceSu', 'OnurCan', 'Berke99',
-  'Melis_', 'YigitHan', 'CerenK', 'Tolga35', 'Aslihan', 'Batuhan',
-  'AlexM', 'LunaStar', 'MaxPower', 'Nova77', 'LeoKing', 'Mia_Play',
-  'Ruzgar', 'Derin_X', 'Kuzey34', 'IremSu', 'Baris_G', 'ErenPro',
+// ---------------------------------------------------------------------------
+// AYARLAR
+// ---------------------------------------------------------------------------
+
+const LEAGUE_ORDER = ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'];
+
+// Havuzdaki botların lig dağılımı (alt liglerde daha çok oyuncu olması doğal).
+const LEAGUE_WEIGHTS = { BRONZE: 24, SILVER: 16, GOLD: 10, PLATINUM: 6, DIAMOND: 4 };
+
+// Liglere göre bot profili aralıkları.
+const LEAGUE_PROFILES = {
+  BRONZE: { coin: [300, 2800], rating: [880, 1040], matches: [12, 120], diamond: [0, 40] },
+  SILVER: { coin: [3200, 7200], rating: [1000, 1120], matches: [80, 260], diamond: [5, 120] },
+  GOLD: { coin: [7800, 14500], rating: [1080, 1220], matches: [150, 420], diamond: [20, 220] },
+  PLATINUM: { coin: [15500, 29000], rating: [1180, 1330], matches: [260, 650], diamond: [40, 380] },
+  DIAMOND: { coin: [30500, 58000], rating: [1280, 1450], matches: [400, 900], diamond: [80, 600] },
+};
+
+// Ligine göre botun temel beceri düzeyi (0 = acemi, 1 = usta).
+const LEAGUE_BASE_SKILL = { BRONZE: 0.25, SILVER: 0.4, GOLD: 0.55, PLATINUM: 0.7, DIAMOND: 0.85 };
+
+// !!! Kendi avatar kimliklerini buraya ekle (satın alınabilen avatarların id'leri).
+const BOT_AVATAR_POOL = ['kedi', 'kaplan', 'foxboy'];
+
+// Çerçeveler: 'default' daha sık çıksın.
+const BOT_FRAME_POOL = [
+  'default', 'default', 'default', 'default', 'default',
+  'winter', 'candy', 'makine', 'forest', 'king', 'witch', 'sea', 'train',
 ];
 
-// Oyundaki mevcut avatar ve çerçeve ID'leri
-const BOT_AVATARS = ['kedi', 'kaplan', 'foxboy', 'default'];
-const BOT_FRAMES_BY_LEAGUE = {
-  BRONZE: ['default', 'forest'],
-  SILVER: ['forest', 'winter', 'candy'],
-  GOLD: ['winter', 'king', 'makine'],
-  PLATINUM: ['king', 'witch', 'sea'],
-  DIAMOND: ['king', 'train', 'witch'],
-};
+const BASE_NAMES = [
+  'Elif', 'Mert', 'Kaan', 'Zeynep', 'Burak', 'Ece', 'Emre', 'Selin', 'Can', 'Deniz',
+  'Defne', 'Arda', 'Mina', 'Alp', 'Ada', 'Baran', 'Yagiz', 'Nehir', 'Ozan', 'Irmak',
+  'Ahmet', 'Ayse', 'Fatma', 'Mehmet', 'Hasan', 'Merve', 'Oguz', 'Cem', 'Gizem', 'Tuna',
+  'Alex', 'Lucas', 'Mia', 'Noah', 'Emma', 'Liam', 'Sofia', 'Leo', 'Chloe', 'Max',
+  'Anna', 'Tom', 'Ivan', 'Lena', 'Marco', 'Sara', 'Nico', 'Eva', 'Jonas', 'Luca',
+  'Berk', 'Duru', 'Ceren', 'Tolga', 'Pelin', 'Onur', 'Sena', 'Eren', 'Asya', 'Kerem',
+];
+const NAME_SUFFIXES = [
+  '', '', '', '_34', '35', '_gamer', 'x', '07', '_tr', '99', '.m', '_oyun', '2000',
+  '_pro', '01', '_42', '58', '_x', '88', 'xd', '_1', '21', 'TR', '_06',
+];
 
-const BOT_DIFFICULTY = {
-  BRONZE: {
-    thinkMinMs: 1400,
-    thinkMaxMs: 2800,
-    useSpecialChance: 0.45,
-    emojiChance: 0.12,
-    optimalFlipChance: 0.40,
-  },
-  SILVER: {
-    thinkMinMs: 1200,
-    thinkMaxMs: 2400,
-    useSpecialChance: 0.65,
-    emojiChance: 0.16,
-    optimalFlipChance: 0.60,
-  },
-  GOLD: {
-    thinkMinMs: 1000,
-    thinkMaxMs: 2100,
-    useSpecialChance: 0.80,
-    emojiChance: 0.20,
-    optimalFlipChance: 0.78,
-  },
-  PLATINUM: {
-    thinkMinMs: 900,
-    thinkMaxMs: 1800,
-    useSpecialChance: 0.90,
-    emojiChance: 0.22,
-    optimalFlipChance: 0.90,
-  },
-  DIAMOND: {
-    thinkMinMs: 800,
-    thinkMaxMs: 1500,
-    useSpecialChance: 0.96,
-    emojiChance: 0.25,
-    optimalFlipChance: 0.98,
-  },
-};
+// ---------------------------------------------------------------------------
+// YARDIMCILAR
+// ---------------------------------------------------------------------------
 
-function pickRandom(arr) {
-  return arr[Math.floor(Math.random() * arr.length)];
-}
+const rand = (min, max) => Math.floor(min + Math.random() * (max - min + 1));
+const randRange = (range) => rand(range[0], range[1]);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-function randomBetween(min, max) {
-  return Math.floor(min + Math.random() * (max - min + 1));
-}
+function createBotSystem(ctx) {
+  const ENABLED = process.env.BOTS_ENABLED !== 'false';
+  const POOL_SIZE = clamp(Number(process.env.BOT_POOL_SIZE) || 60, 10, 400);
+  const WAIT_MIN = Number(process.env.BOT_WAIT_MIN_MS) || 7000;
+  const WAIT_MAX = Math.max(WAIT_MIN + 1000, Number(process.env.BOT_WAIT_MAX_MS) || 16000);
 
-/**
- * Gerçek oyuncunun ligine ve puanına uygun sanal bot profili üretir.
- * Firestore'a yazılmaz, sıralamaya etki etmez.
- */
-function createVirtualBot(targetPlayer) {
-  const league = targetPlayer?.profile?.leagueTier || 'BRONZE';
-  const baseRating = Number(targetPlayer?.profile?.playerSkillRating) || 1000;
-  const ratingOffset = randomBetween(-65, 65);
-  const botId = `bot_${randomUUID()}`;
+  let pool = [];
+  const busyBots = new Set(); // şu an maçta olan botlar
+  const recentBots = new Map(); // oyuncu uid -> son karşılaştığı botlar
 
-  let name = pickRandom(BOT_NAMES);
-  if (name.toLowerCase() === String(targetPlayer?.playerName || '').toLowerCase()) {
-    name = `${name}_2`;
+  // -------------------------------------------------------------------------
+  // BOT PROFİLİ ÜRETİMİ
+  // -------------------------------------------------------------------------
+
+  function makeName() {
+    let base = pick(BASE_NAMES);
+    if (Math.random() < 0.25) base = base.toLowerCase();
+    let name = base + pick(NAME_SUFFIXES);
+    if (Math.random() < 0.12) name = base + rand(1, 99);
+    return name.slice(0, 16);
   }
 
-  const frames = BOT_FRAMES_BY_LEAGUE[league] || BOT_FRAMES_BY_LEAGUE.BRONZE;
-
-  // Sahte WebSocket nesnesi: server.js mesaj gönderdiğinde yakalar, hiç hata vermez
-  const virtualWs = {
-    id: botId,
-    uid: botId,
-    playerName: name,
-    avatar: pickRandom(BOT_AVATARS),
-    roomId: null,
-    privateRoomId: null,
-    readyState: 1, // WebSocket.OPEN
-    isBot: true,
-    send() {},
-    ping() {},
-    terminate() {},
-  };
-
-  return {
-    ws: virtualWs,
-    playerName: name,
-    uid: botId,
-    isBot: true,
-    queuedAt: Date.now(),
-    profile: {
-      uid: botId,
-      docId: null,
-      username: name,
-      avatar: virtualWs.avatar,
-      profileFrame: pickRandom(frames),
-      coin: randomBetween(350, 4500),
-      diamond: randomBetween(1, 25),
-      winStreak: randomBetween(0, 3),
-      leagueTier: league,
-      playerSkillRating: Math.max(800, baseRating + ratingOffset),
-      isBot: true,
-    },
-  };
-}
-
-/**
- * Sıra bottaysa insansı bekleme süresiyle bir sonraki hamleyi planlar.
- */
-function scheduleBotTurnIfNeeded(room, actions, extraDelayMs = 0) {
-  if (!room || room.isFinished) return;
-
-  const activeId = room.turnPlayerId;
-  const botPlayer = room.players[activeId];
-  if (!botPlayer || !botPlayer.isBot) return;
-
-  if (botPlayer.botActionTimer) {
-    clearTimeout(botPlayer.botActionTimer);
-    botPlayer.botActionTimer = null;
-  }
-
-  const cfg = BOT_DIFFICULTY[botPlayer.leagueTier] || BOT_DIFFICULTY.BRONZE;
-  const delay = extraDelayMs + randomBetween(cfg.thinkMinMs, cfg.thinkMaxMs);
-
-  botPlayer.botActionTimer = setTimeout(() => {
-    botPlayer.botActionTimer = null;
-    executeBotStep(room, activeId, actions, cfg);
-  }, delay);
-}
-
-function executeBotStep(room, botId, actions, cfg) {
-  if (!room || room.isFinished || room.turnPlayerId !== botId) return;
-
-  const bot = room.players[botId];
-  const oppId = Object.keys(room.players).find((id) => id !== botId);
-  const opp = room.players[oppId];
-  if (!bot || !opp) return;
-
-  // 1) Rakibin açık kartını kapatma hakkı varsa en mantıklı kartı seç
-  if ((bot.pendingFlipCount || 0) > 0) {
-    const openSlots = opp.slots.filter((s) => s.revealed);
-    if (openSlots.length > 0) {
-      let chosen = pickRandom(openSlots);
-      // Zorluk yüksekse, rakibin henüz kapalı olan en kritik numaralarına göre akıllı seçim yap
-      if (Math.random() < cfg.optimalFlipChance) {
-        chosen = openSlots[openSlots.length - 1];
+  async function uniqueName(used, db) {
+    for (let i = 0; i < 40; i += 1) {
+      const name = makeName();
+      const key = name.toLowerCase();
+      if (used.has(key)) continue;
+      if (db) {
+        try {
+          const snap = await db
+            .collection('_username_index')
+            .doc(name.toLocaleLowerCase('tr-TR'))
+            .get();
+          if (snap.exists) continue; // gerçek bir oyuncu bu adı kullanıyor
+        } catch (_) {
+          /* kontrol edilemezse devam */
+        }
       }
-      actions.handleGameAction(bot.ws, {
-        action: 'FLIP_OPPONENT_SLOT',
-        slotIndex: chosen.slotIndex,
-      });
-      scheduleBotTurnIfNeeded(room, actions, 250);
+      used.add(key);
+      return name;
     }
-    return;
+    const fallback = `${pick(BASE_NAMES)}${rand(100, 9999)}`.slice(0, 16);
+    used.add(fallback.toLowerCase());
+    return fallback;
   }
 
-  // 2) Elde kart yoksa: önce kaydedilmiş +1/+2 özel kartı kullanmayı değerlendir, yoksa desteden çek
-  if (!bot.heldCard) {
-    const saved = bot.savedSpecialCards || [];
-    const oppOpenCount = opp.slots.filter((s) => s.revealed).length;
+  async function generateBot(league, used, db) {
+    const prof = LEAGUE_PROFILES[league];
+    const uid = `bot_${ctx.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const totalMatches = randRange(prof.matches);
+    const winRate = 0.4 + Math.random() * 0.22;
+    const totalWins = Math.round(totalMatches * winRate);
+    const totalLosses = Math.max(
+      0,
+      totalMatches - totalWins - rand(0, Math.floor(totalMatches * 0.05)),
+    );
+    const recentResults = Array.from(
+      { length: Math.min(12, totalMatches) },
+      () => (Math.random() < winRate ? 'WIN' : 'LOSS'),
+    );
+    let winStreak = 0;
+    for (let i = recentResults.length - 1; i >= 0 && recentResults[i] === 'WIN'; i -= 1) {
+      winStreak += 1;
+    }
+    const skill = clamp(LEAGUE_BASE_SKILL[league] + (Math.random() - 0.5) * 0.2, 0.1, 0.95);
 
-    if (saved.length > 0 && oppOpenCount > 0 && Math.random() < cfg.useSpecialChance) {
-      actions.handleGameAction(bot.ws, {
-        action: 'ACTIVATE_SPECIAL_CARD',
-        source: 'SAVED',
-        cardIndex: saved.length - 1,
-      });
-      scheduleBotTurnIfNeeded(room, actions, 300);
+    return {
+      uid,
+      docId: uid,
+      username: await uniqueName(used, db),
+      avatar: pick(BOT_AVATAR_POOL),
+      profileFrame: pick(BOT_FRAME_POOL),
+      coin: randRange(prof.coin),
+      diamond: randRange(prof.diamond),
+      leagueTier: league,
+      playerSkillRating: randRange(prof.rating),
+      totalMatches,
+      totalWins,
+      totalLosses,
+      winStreak,
+      recentResults,
+      botSkill: Math.round(skill * 100) / 100,
+      botSpeed: Math.round((0.85 + Math.random() * 0.5) * 100) / 100,
+      botEmojiRate: Math.round((0.02 + Math.random() * 0.07) * 100) / 100,
+      createdAtMs: Date.now() - rand(5, 150) * 86400000,
+    };
+  }
+
+  function leagueSlots(count) {
+    const total = Object.values(LEAGUE_WEIGHTS).reduce((a, b) => a + b, 0);
+    const slots = [];
+    for (const league of LEAGUE_ORDER) {
+      const n = Math.round((count * LEAGUE_WEIGHTS[league]) / total);
+      for (let i = 0; i < n; i += 1) slots.push(league);
+    }
+    while (slots.length < count) slots.push('BRONZE');
+    return slots.slice(0, count);
+  }
+
+  async function generatePool(count, used, db) {
+    const bots = [];
+    for (const league of leagueSlots(count)) {
+      bots.push(await generateBot(league, used, db));
+    }
+    return bots;
+  }
+
+  // Firestore'a yazılacak belge (users belgesiyle aynı alan isimleri).
+  function toDoc(bot) {
+    return {
+      uid: bot.uid,
+      username: bot.username,
+      avatar: bot.avatar,
+      profileFrame: bot.profileFrame,
+      coin: bot.coin,
+      diamond: bot.diamond,
+      leagueTier: bot.leagueTier,
+      playerSkillRating: bot.playerSkillRating,
+      totalMatches: bot.totalMatches,
+      totalWins: bot.totalWins,
+      totalLosses: bot.totalLosses,
+      winStreak: bot.winStreak,
+      recentResults: bot.recentResults,
+      isBot: true,
+      botSkill: bot.botSkill,
+      botSpeed: bot.botSpeed,
+      botEmojiRate: bot.botEmojiRate,
+      createdAt: ctx.TimestampFromMillis(bot.createdAtMs),
+      lastActiveAt: ctx.ServerTimestamp(),
+    };
+  }
+
+  function normalizeDoc(doc) {
+    const x = doc.data();
+    if (!x || typeof x.username !== 'string' || !x.username.trim()) return null;
+    return {
+      uid: x.uid || doc.id,
+      docId: doc.id,
+      username: x.username,
+      avatar: x.avatar || pick(BOT_AVATAR_POOL),
+      profileFrame: x.profileFrame || 'default',
+      coin: Number(x.coin) || 500,
+      diamond: Number(x.diamond) || 0,
+      leagueTier: LEAGUE_ORDER.includes(x.leagueTier) ? x.leagueTier : 'BRONZE',
+      playerSkillRating: Number(x.playerSkillRating) || 1000,
+      totalMatches: Number(x.totalMatches) || 0,
+      totalWins: Number(x.totalWins) || 0,
+      totalLosses: Number(x.totalLosses) || 0,
+      winStreak: Number(x.winStreak) || 0,
+      recentResults: Array.isArray(x.recentResults) ? x.recentResults.slice(-20) : [],
+      botSkill: Number(x.botSkill) || 0.4,
+      botSpeed: Number(x.botSpeed) || 1,
+      botEmojiRate: Number(x.botEmojiRate) || 0.04,
+    };
+  }
+
+  async function init() {
+    if (!ENABLED) {
+      console.log('🤖 Bot sistemi kapalı (BOTS_ENABLED=false).');
+      return;
+    }
+    const db = ctx.getDb();
+    if (!db) {
+      pool = await generatePool(POOL_SIZE, new Set(), null);
+      console.log(`🤖 Bot havuzu hazır (bellek modu): ${pool.length} bot`);
       return;
     }
 
-    actions.handleGameAction(bot.ws, { action: 'DRAW_CARD' });
-    scheduleBotTurnIfNeeded(room, actions, 250);
-    return;
-  }
+    const snap = await db.collection('bots').get();
+    const existing = snap.docs.map(normalizeDoc).filter(Boolean);
+    const used = new Set(existing.map((b) => b.username.toLowerCase()));
+    const need = Math.max(0, POOL_SIZE - existing.length);
+    const created = need > 0 ? await generatePool(need, used, db) : [];
 
-  // 3) Elde +1 veya +2 özel kart varsa
-  const held = bot.heldCard;
-  if (held.type === 'PLUS_ONE' || held.type === 'PLUS_TWO') {
-    const oppOpenCount = opp.slots.filter((s) => s.revealed).length;
-    if (oppOpenCount > 0 && Math.random() < cfg.useSpecialChance) {
-      actions.handleGameAction(bot.ws, {
-        action: 'ACTIVATE_SPECIAL_CARD',
-        source: 'HELD',
-      });
-      scheduleBotTurnIfNeeded(room, actions, 300);
-    } else {
-      actions.handleGameAction(bot.ws, { action: 'KEEP_SPECIAL_CARD' });
+    if (created.length > 0) {
+      const batch = db.batch();
+      for (const bot of created) {
+        batch.set(db.collection('bots').doc(bot.docId), toDoc(bot));
+      }
+      await batch.commit();
     }
-    return;
+    pool = [...existing, ...created];
+    console.log(`🤖 Bot havuzu hazır: ${pool.length} bot (${created.length} yeni oluşturuldu)`);
   }
 
-  // 4) Elde sayı kartı varsa: kendi yuvası kapalıysa yerleştir, değilse ıskartaya at
-  if (held.type === 'NUMBER') {
-    const val = held.value;
-    const targetSlot = val >= 1 && val <= bot.slots.length ? bot.slots[val - 1] : null;
-    if (targetSlot && !targetSlot.revealed) {
-      actions.handleGameAction(bot.ws, {
-        action: 'PLACE_CARD',
-        slotIndex: val,
-      });
-      // Yerleştirince alttan yeni kart çıktı, sıra hala botta -> devam et
-      scheduleBotTurnIfNeeded(room, actions, 250);
-    } else {
-      // Bazen ıskartaya atarken gerçekçi emoji gönder
-      if (Math.random() < cfg.emojiChance) {
-        const emojis = ['😄', '😮', '😂', '🔥', '👏'];
-        actions.broadcastRoomState(room, {
+  // -------------------------------------------------------------------------
+  // BOT SEÇİMİ + ZORLUK
+  // -------------------------------------------------------------------------
+
+  function pickBot(profile, humanUid) {
+    if (!pool.length) return null;
+    const tier = LEAGUE_ORDER.includes(profile?.leagueTier) ? profile.leagueTier : 'BRONZE';
+    const tierIdx = LEAGUE_ORDER.indexOf(tier);
+    const recent = recentBots.get(humanUid) || [];
+    const free = (b) => !busyBots.has(b.uid) && !recent.includes(b.uid);
+
+    let candidates = pool.filter((b) => b.leagueTier === tier && free(b));
+    if (!candidates.length) {
+      candidates = pool.filter(
+        (b) => Math.abs(LEAGUE_ORDER.indexOf(b.leagueTier) - tierIdx) <= 1 && free(b),
+      );
+    }
+    if (!candidates.length) candidates = pool.filter((b) => !busyBots.has(b.uid));
+    if (!candidates.length) return null;
+
+    const rating = Number(profile?.playerSkillRating) || 1000;
+    candidates.sort(
+      (a, b) =>
+        Math.abs(a.playerSkillRating - rating) - Math.abs(b.playerSkillRating - rating),
+    );
+    const bot = pick(candidates.slice(0, Math.min(6, candidates.length)));
+    recentBots.set(humanUid, [...recent, bot.uid].slice(-3));
+    return bot;
+  }
+
+  // Botun o maçtaki oyun ayarları. Beceri = lig tabanı + oyuncunun gidişatına küçük ayar.
+  function buildCfg(bot, humanProfile) {
+    const losses = Math.max(0, Number(humanProfile?.consecutiveLosses) || 0);
+    const wins = Math.max(0, Number(humanProfile?.consecutiveWins) || 0);
+    const adjust = clamp(wins * 0.04, 0, 0.12) - clamp(losses * 0.05, 0, 0.15);
+    const skill = clamp((Number(bot.botSkill) || 0.4) + adjust, 0.05, 0.95);
+    return {
+      skill,
+      speed: clamp((Number(bot.botSpeed) || 1) * (1.3 - skill * 0.4), 0.7, 1.6),
+      useThreshold: skill > 0.6 ? 3 : 2,
+      mistakeRate: (1 - skill) * 0.18,
+      afkRate: (1 - skill) * 0.03,
+      emojiRate: Number(bot.botEmojiRate) || 0.04,
+      endgameAware: skill > 0.45,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // SAHTE WEBSOCKET (bot oyuncusu)
+  // -------------------------------------------------------------------------
+
+  function makeBotWs(bot) {
+    const botWs = {
+      id: ctx.randomUUID(),
+      uid: bot.uid,
+      playerName: bot.username,
+      avatar: bot.avatar,
+      roomId: null,
+      privateRoomId: null,
+      isBot: true,
+      readyState: ctx.WebSocket.OPEN,
+      send(raw) {
+        try {
+          const msg = JSON.parse(raw);
+          if (msg && msg.type === 'INVALID_MOVE') handleInvalid(botWs);
+        } catch (_) {
+          /* yoksay */
+        }
+      },
+    };
+    return botWs;
+  }
+
+  function findBotPlayer(room) {
+    for (const [id, player] of Object.entries(room.players)) {
+      if (player.isBot) return { id, player };
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // HAMLE KARARI
+  // -------------------------------------------------------------------------
+
+  function pickSavedIndex(saved, oppOpen) {
+    const want = oppOpen >= 2 ? 'PLUS_TWO' : 'PLUS_ONE';
+    const idx = saved.findIndex((c) => c.type === want);
+    return idx >= 0 ? idx : saved.length - 1;
+  }
+
+  function decide(room, me, safe) {
+    const cfg = me.bot.cfg;
+    const oppEntry = Object.entries(room.players).find(([id]) => id !== me.ws.id);
+    if (!oppEntry) return null;
+    const opp = oppEntry[1];
+
+    const oppOpenSlots = opp.slots.filter((s) => s.revealed);
+    const oppOpen = oppOpenSlots.length;
+    const myOpen = me.slots.filter((s) => s.revealed).length;
+    const remainingMs = Math.max(0, room.endsAt - Date.now());
+    const endgame = cfg.endgameAware && remainingMs < 35000 && oppOpen >= myOpen;
+    const mistake = !safe && Math.random() < cfg.mistakeRate;
+    const saved = me.savedSpecialCards || [];
+    const held = me.heldCard;
+
+    // 1) +1 / +2 sonrası rakibin açık kartını kapatma
+    if ((me.pendingFlipCount || 0) > 0) {
+      if (!oppOpenSlots.length) return null;
+      return { action: 'FLIP_OPPONENT_SLOT', slotIndex: pick(oppOpenSlots).slotIndex };
+    }
+
+    // 2) Elde kart yok: saklı özel kartı kullan veya desteden çek
+    if (held === null || held === undefined) {
+      if (saved.length > 0 && oppOpen > 0) {
+        let want =
+          oppOpen >= cfg.useThreshold ||
+          endgame ||
+          oppOpen >= 6 ||
+          (saved.length >= 4 && oppOpen >= 1);
+        if (mistake) want = !want;
+        if (want && oppOpen > 0) {
+          return {
+            action: 'ACTIVATE_SPECIAL_CARD',
+            source: 'SAVED',
+            cardIndex: pickSavedIndex(saved, oppOpen),
+          };
+        }
+      }
+      return { action: 'DRAW_CARD' };
+    }
+
+    // 3) Sayı kartı: sunucu kuralı gereği uygun yuva açıksa yerleştirmek zorunlu
+    if (held.type === 'NUMBER') {
+      const v = held.value;
+      if (v >= 1 && v <= ctx.SLOT_COUNT && me.slots[v - 1] && !me.slots[v - 1].revealed) {
+        return { action: 'PLACE_CARD', slotIndex: v };
+      }
+      return { action: 'DISCARD_CARD' };
+    }
+
+    // 4) Özel kart (+1 / +2) elde: hemen kullan ya da sakla
+    let use =
+      oppOpen >= cfg.useThreshold + 1 ||
+      oppOpen >= 6 ||
+      saved.length >= 4 ||
+      (endgame && oppOpen > 0);
+    if (cfg.skill < 0.4 && oppOpen >= 1 && Math.random() < 0.6) use = true; // acemiler hemen kullanır
+    if (mistake) use = !use;
+    if (use && oppOpen > 0) return { action: 'ACTIVATE_SPECIAL_CARD', source: 'HELD' };
+    return { action: 'KEEP_SPECIAL_CARD' };
+  }
+
+  // İnsan gibi düşünme süresi (ms).
+  function thinkDelay(action, cfg) {
+    const ranges = {
+      DRAW_CARD: [1100, 2600],
+      PLACE_CARD: [900, 2100],
+      DISCARD_CARD: [800, 1900],
+      KEEP_SPECIAL_CARD: [1400, 3000],
+      ACTIVATE_SPECIAL_CARD: [1500, 3300],
+      FLIP_OPPONENT_SLOT: [1000, 2400],
+    };
+    const [a, b] = ranges[action] || [1000, 2200];
+    let d = (a + Math.random() * (b - a)) * cfg.speed;
+    if (Math.random() < 0.07) d += 1500 + Math.random() * 3000; // dalgınlık
+    return Math.round(d);
+  }
+
+  // -------------------------------------------------------------------------
+  // SIRA YÖNETİMİ
+  // -------------------------------------------------------------------------
+
+  function scheduleStep(room, opts = {}) {
+    if (!room || room.isFinished) return;
+    const found = findBotPlayer(room);
+    if (!found) return;
+    const { id, player } = found;
+    if (room.turnPlayerId !== id) return;
+    const st = player.bot;
+    if (!st || st.timer) return;
+
+    const safe = opts.safe === true;
+    const decision = decide(room, player, safe);
+    if (!decision) return;
+
+    // Bazen (acemi botlarda daha sık) sıra boşa geçer, süre dolar. İnsan gibi.
+    if (!safe && decision.action === 'DRAW_CARD' && Math.random() < st.cfg.afkRate) return;
+
+    const introLeft = Math.max(0, room.startedAt + ctx.INTRO_DELAY_MS - Date.now());
+    const wanted = introLeft + thinkDelay(decision.action, st.cfg);
+    // Süre dolmasın diye sınırla.
+    const turnLeft = (room.turnEndsAt || 0) - Date.now();
+    const delay = Math.min(wanted, Math.max(400, turnLeft - 1800));
+
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      runStep(room.roomId, id, safe);
+    }, delay);
+  }
+
+  function runStep(roomId, botId, safe) {
+    const room = ctx.rooms.get(roomId);
+    if (!room || room.isFinished) return;
+    const player = room.players[botId];
+    if (!player || room.turnPlayerId !== botId) return;
+
+    const decision = decide(room, player, safe);
+    if (!decision) return;
+
+    ctx.handleGameAction(player.ws, decision);
+
+    // Ara sıra emoji gönder (en fazla 3 kez, jeton harcamaz).
+    const st = player.bot;
+    if (
+      decision.action === 'PLACE_CARD' &&
+      st.emojiSent < 3 &&
+      Math.random() < st.cfg.emojiRate
+    ) {
+      st.emojiSent += 1;
+      st.emojiTimer = setTimeout(() => {
+        st.emojiTimer = null;
+        const live = ctx.rooms.get(roomId);
+        if (!live || live.isFinished) return;
+        ctx.broadcastRoomState(live, {
           kind: 'PLAYER_EMOJI',
           actorId: botId,
-          emoji: pickRandom(emojis),
+          emoji: pick(ctx.emojis),
         });
-      }
-      actions.handleGameAction(bot.ws, { action: 'DISCARD_CARD' });
+      }, rand(700, 1600));
     }
   }
+
+  // Sunucu botun hamlesini reddederse güvenli moda geç.
+  function handleInvalid(botWs) {
+    const room = ctx.rooms.get(botWs.roomId);
+    if (!room || room.isFinished) return;
+    const found = findBotPlayer(room);
+    if (!found) return;
+    const st = found.player.bot;
+    st.invalid += 1;
+    if (st.invalid > 3) return;
+    setTimeout(() => scheduleStep(room, { safe: true }), 300);
+  }
+
+  // ---- index.js'in çağırdığı kancalar ----
+
+  function onRoomBroadcast(room, eventMeta) {
+    if (!room || !room.hasBot) return;
+    if (eventMeta && eventMeta.kind === 'PLAYER_EMOJI') return;
+    const found = findBotPlayer(room);
+    if (found && found.player.bot) found.player.bot.invalid = 0;
+    scheduleStep(room);
+  }
+
+  function onRoomFinished(room) {
+    if (!room || !room.hasBot) return;
+    const found = findBotPlayer(room);
+    if (!found) return;
+    const st = found.player.bot;
+    if (st) {
+      if (st.timer) clearTimeout(st.timer);
+      if (st.emojiTimer) clearTimeout(st.emojiTimer);
+      st.timer = null;
+      st.emojiTimer = null;
+      busyBots.delete(st.uid);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // KUYRUK YEDEĞİ: oyuncu rakip bulamazsa bot eşleştir
+  // -------------------------------------------------------------------------
+
+  function scheduleFallback(entry) {
+    if (!ENABLED) return;
+    setTimeout(() => tryStartBotMatch(entry, 0), rand(WAIT_MIN, WAIT_MAX));
+  }
+
+  function tryStartBotMatch(entry, attempt) {
+    const ws = entry.ws;
+    if (!ws || ws.readyState !== ctx.WebSocket.OPEN) return;
+    if (!ctx.isQueued(entry)) return; // eşleşti, iptal etti veya çıktı
+    const bot = pickBot(entry.profile, entry.uid);
+    if (!bot) {
+      if (attempt < 5) setTimeout(() => tryStartBotMatch(entry, attempt + 1), 3000);
+      return;
+    }
+    startBotMatch(entry, bot);
+  }
+
+  function startBotMatch(entry, bot) {
+    const cfg = buildCfg(bot, entry.profile);
+    const botWs = makeBotWs(bot);
+
+    ctx.removeFromQueue(entry.ws);
+    busyBots.add(bot.uid);
+
+    const botEntry = {
+      ws: botWs,
+      playerName: bot.username,
+      uid: bot.uid,
+      isBot: true,
+      profile: {
+        uid: bot.uid,
+        docId: bot.docId,
+        username: bot.username,
+        avatar: bot.avatar,
+        profileFrame: bot.profileFrame,
+        coin: bot.coin,
+        winStreak: bot.winStreak || 0,
+        leagueTier: bot.leagueTier,
+        playerSkillRating: bot.playerSkillRating,
+      },
+    };
+
+    let room;
+    try {
+      room = ctx.createMatchRoom(entry, botEntry);
+    } catch (err) {
+      busyBots.delete(bot.uid);
+      console.error(`[🤖 BOT] Oda kurulamadı: ${err.message}`);
+      return;
+    }
+
+    room.hasBot = true;
+    const botPlayer = room.players[botWs.id];
+    botPlayer.isBot = true;
+    botPlayer.bot = {
+      uid: bot.uid,
+      cfg,
+      timer: null,
+      emojiTimer: null,
+      invalid: 0,
+      emojiSent: 0,
+    };
+
+    console.log(
+      `[🤖 BOT] ${entry.playerName} ↔ ${bot.username} (${bot.leagueTier}, beceri ${cfg.skill.toFixed(2)}) | Oda: ${room.roomId}`,
+    );
+    scheduleStep(room);
+  }
+
+  // -------------------------------------------------------------------------
+  // MAÇ SONU: bot profilini güncelle (bots koleksiyonu)
+  // -------------------------------------------------------------------------
+
+  async function recordMatchResult(botPlayer, result) {
+    const bot = pool.find((b) => b.uid === botPlayer.uid);
+    if (!bot) return;
+
+    bot.totalMatches = (bot.totalMatches || 0) + 1;
+    if (result === 'WIN') {
+      bot.totalWins = (bot.totalWins || 0) + 1;
+      bot.winStreak = (bot.winStreak || 0) + 1;
+    } else if (result === 'LOSS') {
+      bot.totalLosses = (bot.totalLosses || 0) + 1;
+      bot.winStreak = 0;
+    }
+    bot.recentResults = [...(bot.recentResults || []), result].slice(-20);
+
+    try {
+      const outcome = ctx.economy.coinsForResult(result, bot.coin);
+      const range = LEAGUE_PROFILES[bot.leagueTier].coin;
+      bot.coin = clamp(Number(outcome.currentCoins) || bot.coin, range[0], range[1]);
+    } catch (_) {
+      /* ekonomi hesaplanamazsa altın aynı kalsın */
+    }
+    const ratingRange = LEAGUE_PROFILES[bot.leagueTier].rating;
+    bot.playerSkillRating = clamp(
+      bot.playerSkillRating + (result === 'WIN' ? 8 : result === 'LOSS' ? -8 : 0),
+      ratingRange[0] - 40,
+      ratingRange[1] + 40,
+    );
+
+    const db = ctx.getDb();
+    if (!db) return;
+    try {
+      await db.collection('bots').doc(bot.docId).update({
+        coin: bot.coin,
+        playerSkillRating: bot.playerSkillRating,
+        totalMatches: bot.totalMatches,
+        totalWins: bot.totalWins || 0,
+        totalLosses: bot.totalLosses || 0,
+        winStreak: bot.winStreak || 0,
+        recentResults: bot.recentResults,
+        lastActiveAt: ctx.ServerTimestamp(),
+      });
+    } catch (err) {
+      console.warn(`[🤖 BOT] Profil güncellenemedi (${bot.docId}): ${err.message}`);
+    }
+  }
+
+  return {
+    init,
+    scheduleFallback,
+    onRoomBroadcast,
+    onRoomFinished,
+    recordMatchResult,
+    getPoolSize: () => pool.length,
+    __test: { decide, buildCfg, pickBot, generatePool, startBotMatch },
+  };
 }
 
-module.exports = {
-  createVirtualBot,
-  scheduleBotTurnIfNeeded,
-};
+module.exports = { createBotSystem };

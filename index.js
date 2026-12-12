@@ -10,7 +10,22 @@ const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
 const { getNextFriendsLevels } = require('./friends_match_flow');
-const { createBotSystem } = require('./bot_manager');
+
+// bot_manager.js yoksa (dosya yüklenmemişse) sunucu çökmesin, botsuz çalışsın.
+let createBotSystem;
+try {
+  ({ createBotSystem } = require('./bot_manager'));
+} catch (err) {
+  console.warn(`⚠️ bot_manager.js yüklenemedi, bot sistemi KAPALI: ${err.message}`);
+  createBotSystem = () => ({
+    init: async () => {},
+    scheduleFallback: () => {},
+    onRoomBroadcast: () => {},
+    onRoomFinished: () => {},
+    recordMatchResult: async () => {},
+    getPoolSize: () => 0,
+  });
+}
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;

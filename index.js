@@ -10,6 +10,7 @@ const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
 const { getNextFriendsLevels } = require('./friends_match_flow');
+const botEngine = require('./bot_engine');
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -17,6 +18,7 @@ const MAX_NAME_LENGTH = 16;
 const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
 const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
 const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
+const BOT_MATCH_WAIT_MS = Number(process.env.BOT_MATCH_WAIT_MS) || 6500; // 6.5 sn rakip bulunmazsa bot gelir
 const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
 const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
@@ -52,14 +54,6 @@ const AD_GOLD_HIGH_THRESHOLD = 10000;
 const AD_GOLD_LIMIT_LOW = 2;
 const AD_GOLD_LIMIT_MID = 1;
 const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
-
-// --- GÜNLÜK SANDIK (ÖDÜLLÜ REKLAM) AYARLARI ---
-// Oyuncu günde en fazla 3 kez ödüllü reklam izleyip sandık açabilir.
-const CHEST_DAILY_LIMIT = 3;
-const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1; // sandıktan en az elmas
-const CHEST_DIAMOND_MAX = Number(process.env.CHEST_DIAMOND_MAX) || 3; // sandıktan en çok elmas
-const CHEST_GOLD_REWARD = Number(process.env.CHEST_GOLD_REWARD) || 0; // istersen sandıktan ekstra altın (0 = yok)
-const CHEST_MIN_INTERVAL_MS = 10 * 1000; // arka arkaya istek koruması
 
 // --- HAFTALIK ALTIN LİG TABLOSU ---
 const LEAGUES = [
@@ -291,8 +285,11 @@ async function settleMatch(room, winnerId, reason) {
   const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
   const byUid = {};
 
+  // Bot maçlarında yalnızca gerçek oyuncuyu kaydet; bot sıralamaya ve DB'ye girmez.
+  const humanEntries = entries.filter(({ player }) => !player.isBot);
+
   if (!db) {
-    for (const entry of entries) {
+    for (const entry of humanEntries) {
       const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
       const beforeCoins = Number(profile.coin) || 0;
       const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && entry.result === 'LOSS';
@@ -323,24 +320,24 @@ async function settleMatch(room, winnerId, reason) {
     const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
     if (ledger.exists && cachedEconomy) return cachedEconomy;
 
-    const indexRefs = entries.map(({ player }) =>
+    const indexRefs = humanEntries.map(({ player }) =>
       db.collection('_player_index').doc(player.uid),
     );
     const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
-    const refs = entries.map(({ player }, index) => {
+    const refs = humanEntries.map(({ player }, index) => {
       const playerId = indexSnapshots[index].data()?.playerId || player.docId;
       return db.collection('users').doc(playerId);
     });
     const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
     const profiles = snapshots.map((snap, index) => {
-      if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
+      if (!snap.exists || snap.data()?.uid !== humanEntries[index].player.uid) {
         throw new Error('PLAYER_PROFILE_NOT_FOUND');
       }
       return snap.data();
     });
     const updated = [];
-    for (let i = 0; i < entries.length; i += 1) {
-      const { player, opponent, result } = entries[i];
+    for (let i = 0; i < humanEntries.length; i += 1) {
+      const { player, opponent, result } = humanEntries[i];
       const data = profiles[i];
       const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
       const beforeCoins = Math.max(0, Number(data.coin) || 0);
@@ -355,7 +352,7 @@ async function settleMatch(room, winnerId, reason) {
         result,
         durationSeconds,
         opponentUid: opponent.uid,
-        opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
+        opponentRating: Number(opponent.playerSkillRating) || 1000,
         abandoned: isAbandoned,
       });
       stats.winStreak = nextStreak;
@@ -408,6 +405,7 @@ async function settleMatch(room, winnerId, reason) {
       matchSource: room.matchSource || 'matchmaking',
       gameMode: room.gameMode || 'classic',
       privateRoomId: room.privateRoomId || null,
+      vsBot: entries.some((e) => e.player.isBot),
       reason,
       startedAt: TimestampFromMillis(room.startedAt),
       durationSeconds,
@@ -421,6 +419,7 @@ async function settleMatch(room, winnerId, reason) {
 async function unchangedMatchEconomy(room) {
   const result = {};
   for (const player of Object.values(room.players)) {
+    if (player.isBot) continue;
     let currentCoins = Number(player.startingCoins) || 0;
     if (db && player.uid) {
       try {
@@ -558,82 +557,7 @@ async function claimAdGoldReward(uid) {
   });
 }
 
-function rollChestDiamonds() {
-  const min = Math.max(1, CHEST_DIAMOND_MIN);
-  const max = Math.max(min, CHEST_DIAMOND_MAX);
-  return min + Math.floor(Math.random() * (max - min + 1));
-}
-
-async function claimChestReward(uid) {
-  if (uidIsAlreadyPlaying(uid)) throw new Error('CHEST_IN_MATCH');
-  const now = Date.now();
-  const today = turkeyDateKey(now);
-  const diamonds = rollChestDiamonds();
-  const gold = Math.max(0, CHEST_GOLD_REWARD);
-
-  if (!db) {
-    const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
-    const used = profile.chestDate === today
-      ? Math.max(0, Number(profile.chestCount) || 0)
-      : 0;
-    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_LIMIT');
-    if (now - (Number(profile.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
-      throw new Error('CHEST_TOO_FAST');
-    }
-    profile.diamond = Math.max(0, Number(profile.diamond) || 0) + diamonds;
-    if (gold > 0) profile.coin = Math.max(0, Number(profile.coin) || 0) + gold;
-    profile.chestDate = today;
-    profile.chestCount = used + 1;
-    profile.chestLastMs = now;
-    memoryUserStore.set(uid, profile);
-    return {
-      diamonds,
-      gold,
-      currentDiamonds: profile.diamond,
-      remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
-    };
-  }
-
-  const profile = await loadPlayerProfile(uid);
-  const ref = db.collection('users').doc(profile.docId);
-
-  return db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const data = snap.data();
-    if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
-
-    const used = data.chestDate === today
-      ? Math.max(0, Number(data.chestCount) || 0)
-      : 0;
-    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_LIMIT');
-    if (now - (Number(data.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
-      throw new Error('CHEST_TOO_FAST');
-    }
-
-    const nextDiamonds = Math.max(0, Number(data.diamond) || 0) + diamonds;
-    const update = {
-      diamond: nextDiamonds,
-      chestDate: today,
-      chestCount: used + 1,
-      chestLastMs: now,
-      lastChestAt: ServerTimestamp(),
-    };
-    if (gold > 0) update.coin = Math.max(0, Number(data.coin) || 0) + gold;
-    tx.set(ref, update, { merge: true });
-
-    return {
-      diamonds,
-      gold,
-      currentDiamonds: nextDiamonds,
-      remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
-    };
-  });
-}
-
 const AD_ERROR_MESSAGES = {
-  CHEST_LIMIT: 'Bugünkü sandık haklarını kullandın.',
-  CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
-  CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
   AD_REWARD_NOT_ELIGIBLE: 'Şu an reklam ödülü için uygun değilsin.',
   AD_REWARD_LIMIT: 'Bugünkü reklam hakkın doldu.',
   AD_REWARD_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
@@ -675,13 +599,6 @@ async function handleAdHttp(req, res, path) {
       return;
     }
 
-    if (path === '/chest-reward') {
-      const chest = await claimChestReward(uid);
-      console.log(`[🎁 SANDIK] ${uid} +${chest.diamonds} elmas${chest.gold > 0 ? ` +${chest.gold} altın` : ''} (kalan hak: ${chest.remaining})`);
-      sendJson(res, 200, { ok: true, ...chest });
-      return;
-    }
-
     const result = await claimAdGoldReward(uid);
     console.log(`[📺 REKLAM ÖDÜLÜ] ${uid} +${result.reward} altın -> ${result.currentCoins} (kalan hak: ${result.remaining})`);
     sendJson(res, 200, { ok: true, ...result });
@@ -714,7 +631,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if ((path === '/ad-reward' || path === '/chest-reward') && req.method === 'POST') {
+  if (path === '/ad-reward' && req.method === 'POST') {
     handleAdHttp(req, res, path);
     return;
   }
@@ -843,6 +760,12 @@ function scheduleTurnTimer(room, extraDelayMs = 0) {
   room.turnTimer = setTimeout(() => {
     handleTurnTimeout(room.roomId);
   }, duration);
+
+  botEngine.scheduleBotTurnIfNeeded(
+    room,
+    { handleGameAction, broadcastRoomState },
+    extraDelayMs,
+  );
 }
 
 function handleTurnTimeout(roomId) {
@@ -1041,6 +964,12 @@ async function finishMatch(room, winnerId, reason) {
   if (room.turnTimer) {
     clearTimeout(room.turnTimer);
     room.turnTimer = null;
+  }
+  for (const p of Object.values(room.players)) {
+    if (p.botActionTimer) {
+      clearTimeout(p.botActionTimer);
+      p.botActionTimer = null;
+    }
   }
 
   const playerIds = Object.keys(room.players);
@@ -2103,7 +2032,25 @@ async function handleFindMatch(ws, request) {
 
     if (ws.readyState !== WebSocket.OPEN) return;
 
-    matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
+    const queueEntry = {
+      ws,
+      playerName,
+      uid: ws.uid,
+      profile,
+      queuedAt: Date.now(),
+      botTimer: null,
+    };
+
+    queueEntry.botTimer = setTimeout(() => {
+      const idx = matchmakingQueue.findIndex((p) => p.ws.id === ws.id);
+      if (idx === -1 || ws.readyState !== WebSocket.OPEN || ws.roomId) return;
+      const [humanPlayer] = matchmakingQueue.splice(idx, 1);
+      const botPlayer = botEngine.createVirtualBot(humanPlayer);
+      console.log(`[🤖 BOT EŞLEŞME] ${humanPlayer.playerName} (${humanPlayer.profile.leagueTier}) <-> ${botPlayer.playerName}`);
+      createMatchRoom(humanPlayer, botPlayer);
+    }, BOT_MATCH_WAIT_MS);
+
+    matchmakingQueue.push(queueEntry);
     safeSend(ws, {
       type: 'SEARCHING',
       coin: profile.coin,
@@ -2131,6 +2078,8 @@ function tryMatch() {
 
     const player2 = matchmakingQueue.splice(highIndex, 1)[0];
     const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
+    if (player1?.botTimer) clearTimeout(player1.botTimer);
+    if (player2?.botTimer) clearTimeout(player2.botTimer);
 
     if (player1 && player2) {
       createMatchRoom(player1, player2);
@@ -2177,6 +2126,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         profileFrame: p1.profile.profileFrame || 'default',
         uid: p1.profile.uid || '',
         docId: p1.profile.docId,
+        isBot: Boolean(p1.isBot),
         startingCoins: Number(p1.profile.coin) || 0,
         playerSkillRating: p1.profile.playerSkillRating || 1000,
         careerWinStreak: p1.profile.winStreak || 0,
@@ -2197,6 +2147,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         profileFrame: p2.profile.profileFrame || 'default',
         uid: p2.profile.uid || '',
         docId: p2.profile.docId,
+        isBot: Boolean(p2.isBot),
         startingCoins: Number(p2.profile.coin) || 0,
         playerSkillRating: p2.profile.playerSkillRating || 1000,
         careerWinStreak: p2.profile.winStreak || 0,
@@ -2229,6 +2180,13 @@ function createMatchRoom(p1, p2, privateConfig = null) {
 
   sendMatchFound(p1.ws, p2.ws, roomState);
   sendMatchFound(p2.ws, p1.ws, roomState);
+
+  botEngine.scheduleBotTurnIfNeeded(
+    roomState,
+    { handleGameAction, broadcastRoomState },
+    INTRO_DELAY_MS,
+  );
+
   return roomState;
 }
 
@@ -2727,6 +2685,8 @@ function handleGameAction(ws, data) {
 }
 
 function removeFromQueue(ws) {
+  const found = matchmakingQueue.find((p) => p.ws.id === ws.id);
+  if (found?.botTimer) clearTimeout(found.botTimer);
   matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
 }
 
@@ -2743,6 +2703,12 @@ function handleDisconnectInRoom(ws, reason = 'OPPONENT_LEFT') {
   } else {
     if (room.timer) clearTimeout(room.timer);
     if (room.turnTimer) clearTimeout(room.turnTimer);
+    for (const p of Object.values(room.players)) {
+      if (p.botActionTimer) {
+        clearTimeout(p.botActionTimer);
+        p.botActionTimer = null;
+      }
+    }
     rooms.delete(room.roomId);
   }
 }

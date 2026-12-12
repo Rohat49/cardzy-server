@@ -10,6 +10,7 @@ const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
 const { getNextFriendsLevels } = require('./friends_match_flow');
+const { createBotSystem } = require('./bot_manager');
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -53,14 +54,13 @@ const AD_GOLD_LIMIT_LOW = 2;
 const AD_GOLD_LIMIT_MID = 1;
 const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
 
-// --- GÜNLÜK SANDIK (ELMAS & ALTIN) AYARLARI ---
-// Sunucu ortam değişkenlerinden (env) kolayca değiştirilebilir:
-// Günde toplam 3 hak: 2 kez Elmas (tek seferde en fazla 3 elmas), 1 kez Altın
-const CHEST_DAILY_LIMIT = Number(process.env.CHEST_DAILY_LIMIT) || 3;
-const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1;
-const CHEST_DIAMOND_MAX = Math.min(3, Number(process.env.CHEST_DIAMOND_MAX) || 3);
-const CHEST_GOLD_REWARD = Number(process.env.CHEST_GOLD_REWARD) || 120;
-const CHEST_MIN_INTERVAL_MS = 10 * 1000;
+// --- GÜNLÜK SANDIK (ÖDÜLLÜ REKLAM) AYARLARI ---
+// Oyuncu günde en fazla 3 kez ödüllü reklam izleyip sandık açabilir.
+const CHEST_DAILY_LIMIT = 3;
+const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1; // sandıktan en az elmas
+const CHEST_DIAMOND_MAX = Number(process.env.CHEST_DIAMOND_MAX) || 3; // sandıktan en çok elmas
+const CHEST_GOLD_REWARD = Number(process.env.CHEST_GOLD_REWARD) || 0; // istersen sandıktan ekstra altın (0 = yok)
+const CHEST_MIN_INTERVAL_MS = 10 * 1000; // arka arkaya istek koruması
 
 // --- HAFTALIK ALTIN LİG TABLOSU ---
 const LEAGUES = [
@@ -281,6 +281,10 @@ async function loadPlayerProfile(uid) {
 }
 
 async function settleMatch(room, winnerId, reason) {
+  // Botlu maçlarda bot, users koleksiyonunda olmadığı için ayrı hesaplanır.
+  if (Object.values(room.players).some((p) => p.isBot)) {
+    return settleBotMatch(room, winnerId, reason);
+  }
   const playerIds = Object.keys(room.players);
   const entries = playerIds.map((id) => {
     const player = room.players[id];
@@ -419,9 +423,143 @@ async function settleMatch(room, winnerId, reason) {
   });
 }
 
+// --- BOTLU MAÇ SONUCU: sadece gerçek oyuncunun profili/altını güncellenir ---
+async function settleBotMatch(room, winnerId, reason) {
+  const entries = Object.keys(room.players).map((id) => ({ id, player: room.players[id] }));
+  const human = entries.find((e) => !e.player.isBot);
+  const bot = entries.find((e) => e.player.isBot);
+  if (!human || !bot) throw new Error('INVALID_BOT_MATCH');
+  if (winnerId && !room.players[winnerId]) throw new Error('INVALID_WINNER');
+
+  const humanResult = winnerId ? (winnerId === human.id ? 'WIN' : 'LOSS') : 'DRAW';
+  const botResult = winnerId ? (winnerId === bot.id ? 'WIN' : 'LOSS') : 'DRAW';
+  const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
+  const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && humanResult === 'LOSS';
+  const humanUid = human.player.uid;
+
+  if (!db) {
+    const profile = memoryUserStore.get(humanUid) || human.player.profile;
+    const beforeCoins = Number(profile.coin) || 0;
+    const stats = intelligence.recordMatch(profile, {
+      result: humanResult,
+      durationSeconds,
+      opponentUid: bot.player.uid,
+      opponentRating: bot.player.playerSkillRating,
+      abandoned: isAbandoned,
+    });
+    const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
+    Object.assign(profile, stats, { coin: coinOutcome.currentCoins });
+    memoryUserStore.set(humanUid, profile);
+    botSystem.recordMatchResult(bot.player, botResult);
+    return {
+      [humanUid]: {
+        currentCoins: coinOutcome.currentCoins,
+        ...coinOutcome,
+        completedThreeStreak: false,
+        ...stats,
+      },
+    };
+  }
+
+  const ledgerRef = db.collection('matchResults').doc(room.roomId);
+  const result = await db.runTransaction(async (tx) => {
+    const ledger = await tx.get(ledgerRef);
+    const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
+    if (ledger.exists && cachedEconomy) return cachedEconomy;
+
+    const indexSnap = await tx.get(db.collection('_player_index').doc(humanUid));
+    const playerId = indexSnap.data()?.playerId || human.player.docId;
+    const ref = db.collection('users').doc(playerId);
+    const snap = await tx.get(ref);
+    if (!snap.exists || snap.data()?.uid !== humanUid) {
+      throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    }
+    const data = snap.data();
+
+    const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
+    const beforeCoins = Math.max(0, Number(data.coin) || 0);
+    const oldStreak = Math.max(0, Number(data.winStreak) || 0);
+    const nextStreak = humanResult === 'WIN' ? oldStreak + 1 : 0;
+    const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
+    const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
+    const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
+    const newRank = calculateBracketRank(currentCoins, leagueCfg);
+    const stats = intelligence.recordMatch(data, {
+      result: humanResult,
+      durationSeconds,
+      opponentUid: bot.player.uid,
+      opponentRating: Number(bot.player.playerSkillRating) || 1000,
+      abandoned: isAbandoned,
+    });
+    stats.winStreak = nextStreak;
+    const payload = {
+      ...stats,
+      coin: currentCoins,
+      leagueTier: data.leagueTier || 'BRONZE',
+      lastMatchAt: ServerTimestamp(),
+      lastMatchResult: humanResult,
+    };
+    if (isAbandoned) {
+      payload.adCooldownUntil = TimestampFromMillis(
+        Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000,
+      );
+    }
+    tx.set(ref, payload, { merge: true });
+
+    const adDecision = intelligence.canShowInterstitial({
+      ...data,
+      consecutiveLosses: stats.consecutiveLosses,
+      adCooldownUntil: isAbandoned
+        ? Date.now() + AD_POLICY_CONFIG.abandonmentCooldownSeconds * 1000
+        : data.adCooldownUntil,
+    }, { matchFinished: true, config: AD_POLICY_CONFIG });
+
+    const economySummary = {
+      settlementConfirmed: true,
+      username: human.player.name,
+      leagueTier: payload.leagueTier,
+      leagueName: leagueCfg.name,
+      leagueTargetCoins: leagueCfg.targetCoins,
+      preMatchCoins: beforeCoins,
+      currentCoins,
+      netGoldDelta,
+      goldEarned,
+      goldLost,
+      completedThreeStreak: false,
+      winStreak: nextStreak,
+      playerSkillRating: stats.playerSkillRating,
+      interstitialEligible: adDecision.allowed,
+      oldRank,
+      newRank,
+      rankDelta: oldRank - newRank,
+    };
+    const byUid = { [humanUid]: economySummary };
+
+    tx.set(ledgerRef, {
+      roomId: room.roomId,
+      matchSource: room.matchSource || 'matchmaking',
+      gameMode: room.gameMode || 'classic',
+      privateRoomId: null,
+      botMatch: true,
+      reason,
+      startedAt: TimestampFromMillis(room.startedAt),
+      durationSeconds,
+      settledAt: ServerTimestamp(),
+      economyByUid: byUid,
+    });
+    return byUid;
+  });
+
+  botSystem.recordMatchResult(bot.player, botResult).catch((err) => {
+    console.warn(`[🤖 BOT] Sonuç kaydedilemedi: ${err.message}`);
+  });
+  return result;
+}
+
 async function unchangedMatchEconomy(room) {
   const result = {};
   for (const player of Object.values(room.players)) {
+    if (player.isBot) continue;
     let currentCoins = Number(player.startingCoins) || 0;
     if (db && player.uid) {
       try {
@@ -559,84 +697,37 @@ async function claimAdGoldReward(uid) {
   });
 }
 
-// ===========================================================================
-// GÜNLÜK SANDIK SİSTEMİ (3 hak: 2 kez Elmas [max 3], 1 kez Altın)
-// ===========================================================================
-
-function buildDailyChestPlan() {
-  // 2 Elmas + 1 Altın haklarını karıştırarak günlük sırayı oluşturur
-  const plan = ['DIAMOND', 'DIAMOND', 'GOLD'];
-  for (let i = plan.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [plan[i], plan[j]] = [plan[j], plan[i]];
-  }
-  return plan;
+function rollChestDiamonds() {
+  const min = Math.max(1, CHEST_DIAMOND_MIN);
+  const max = Math.max(min, CHEST_DIAMOND_MAX);
+  return min + Math.floor(Math.random() * (max - min + 1));
 }
 
-function rollDiamondChestAmount() {
-  const min = Math.max(1, Math.min(CHEST_DIAMOND_MIN, CHEST_DIAMOND_MAX));
-  const max = Math.max(min, Math.min(3, CHEST_DIAMOND_MAX));
-  return Math.floor(min + Math.random() * (max - min + 1));
-}
-
-async function getChestStatus(uid) {
-  const today = turkeyDateKey();
-  const profile = await loadPlayerProfile(uid);
-  let raw = profile;
-  if (db) {
-    const snap = await db.collection('users').doc(profile.docId).get();
-    raw = snap.data() || {};
-  }
-  const used = raw.chestDate === today
-    ? Math.max(0, Number(raw.chestCount) || 0)
-    : 0;
-  const remaining = Math.max(0, CHEST_DAILY_LIMIT - used);
-  return {
-    dailyLimit: CHEST_DAILY_LIMIT,
-    usedToday: used,
-    remaining,
-    diamondMax: CHEST_DIAMOND_MAX,
-    goldReward: CHEST_GOLD_REWARD,
-  };
-}
-
-async function openDailyChest(uid) {
+async function claimChestReward(uid) {
   if (uidIsAlreadyPlaying(uid)) throw new Error('CHEST_IN_MATCH');
   const now = Date.now();
   const today = turkeyDateKey(now);
+  const diamonds = rollChestDiamonds();
+  const gold = Math.max(0, CHEST_GOLD_REWARD);
 
   if (!db) {
     const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
-    const isToday = profile.chestDate === today;
-    const used = isToday ? Math.max(0, Number(profile.chestCount) || 0) : 0;
-    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_DAILY_LIMIT');
+    const used = profile.chestDate === today
+      ? Math.max(0, Number(profile.chestCount) || 0)
+      : 0;
+    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_LIMIT');
     if (now - (Number(profile.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
       throw new Error('CHEST_TOO_FAST');
     }
-
-    const plan = isToday && Array.isArray(profile.chestDailyPlan) && profile.chestDailyPlan.length === CHEST_DAILY_LIMIT
-      ? profile.chestDailyPlan
-      : buildDailyChestPlan();
-
-    const rewardType = plan[used] || 'DIAMOND';
-    const amount = rewardType === 'DIAMOND' ? rollDiamondChestAmount() : CHEST_GOLD_REWARD;
-
-    if (rewardType === 'DIAMOND') {
-      profile.diamond = Math.max(0, Number(profile.diamond) || 0) + amount;
-    } else {
-      profile.coin = Math.max(0, Number(profile.coin) || 0) + amount;
-    }
-
+    profile.diamond = Math.max(0, Number(profile.diamond) || 0) + diamonds;
+    if (gold > 0) profile.coin = Math.max(0, Number(profile.coin) || 0) + gold;
     profile.chestDate = today;
     profile.chestCount = used + 1;
     profile.chestLastMs = now;
-    profile.chestDailyPlan = plan;
     memoryUserStore.set(uid, profile);
-
     return {
-      rewardType,
-      amount,
-      currentCoins: profile.coin,
+      diamonds,
+      gold,
       currentDiamonds: profile.diamond,
       remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
     };
@@ -650,40 +741,28 @@ async function openDailyChest(uid) {
     const data = snap.data();
     if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
 
-    const isToday = data.chestDate === today;
-    const used = isToday ? Math.max(0, Number(data.chestCount) || 0) : 0;
-
-    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_DAILY_LIMIT');
+    const used = data.chestDate === today
+      ? Math.max(0, Number(data.chestCount) || 0)
+      : 0;
+    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_LIMIT');
     if (now - (Number(data.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
       throw new Error('CHEST_TOO_FAST');
     }
 
-    const plan = isToday && Array.isArray(data.chestDailyPlan) && data.chestDailyPlan.length === CHEST_DAILY_LIMIT
-      ? data.chestDailyPlan
-      : buildDailyChestPlan();
-
-    const rewardType = plan[used] || 'DIAMOND';
-    const amount = rewardType === 'DIAMOND' ? rollDiamondChestAmount() : CHEST_GOLD_REWARD;
-
-    const currentCoins = Math.max(0, Number(data.coin) || 0);
-    const currentDiamonds = Math.max(0, Number(data.diamond) || 0);
-    const nextCoins = rewardType === 'GOLD' ? currentCoins + amount : currentCoins;
-    const nextDiamonds = rewardType === 'DIAMOND' ? currentDiamonds + amount : currentDiamonds;
-
-    tx.set(ref, {
-      coin: nextCoins,
+    const nextDiamonds = Math.max(0, Number(data.diamond) || 0) + diamonds;
+    const update = {
       diamond: nextDiamonds,
       chestDate: today,
       chestCount: used + 1,
       chestLastMs: now,
-      chestDailyPlan: plan,
       lastChestAt: ServerTimestamp(),
-    }, { merge: true });
+    };
+    if (gold > 0) update.coin = Math.max(0, Number(data.coin) || 0) + gold;
+    tx.set(ref, update, { merge: true });
 
     return {
-      rewardType,
-      amount,
-      currentCoins: nextCoins,
+      diamonds,
+      gold,
       currentDiamonds: nextDiamonds,
       remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
     };
@@ -691,13 +770,13 @@ async function openDailyChest(uid) {
 }
 
 const AD_ERROR_MESSAGES = {
+  CHEST_LIMIT: 'Bugünkü sandık haklarını kullandın.',
+  CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
+  CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
   AD_REWARD_NOT_ELIGIBLE: 'Şu an reklam ödülü için uygun değilsin.',
   AD_REWARD_LIMIT: 'Bugünkü reklam hakkın doldu.',
   AD_REWARD_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
   AD_REWARD_IN_MATCH: 'Maç sırasında ödül alınamaz.',
-  CHEST_DAILY_LIMIT: 'Bugünkü sandık hakkın doldu.',
-  CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
-  CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
 };
 
 function sendJson(res, status, body) {
@@ -735,16 +814,10 @@ async function handleAdHttp(req, res, path) {
       return;
     }
 
-    if (path === '/chest-status') {
-      const status = await getChestStatus(uid);
-      sendJson(res, 200, { ok: true, ...status });
-      return;
-    }
-
-    if (path === '/chest-open') {
-      const chestResult = await openDailyChest(uid);
-      console.log(`[🎁 SANDIK ÖDÜLÜ] ${uid} +${chestResult.amount} ${chestResult.rewardType} (kalan hak: ${chestResult.remaining})`);
-      sendJson(res, 200, { ok: true, ...chestResult });
+    if (path === '/chest-reward') {
+      const chest = await claimChestReward(uid);
+      console.log(`[🎁 SANDIK] ${uid} +${chest.diamonds} elmas${chest.gold > 0 ? ` +${chest.gold} altın` : ''} (kalan hak: ${chest.remaining})`);
+      sendJson(res, 200, { ok: true, ...chest });
       return;
     }
 
@@ -780,17 +853,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (path === '/ad-reward' && req.method === 'POST') {
-    handleAdHttp(req, res, path);
-    return;
-  }
-
-  if (path === '/chest-status' && req.method === 'GET') {
-    handleAdHttp(req, res, path);
-    return;
-  }
-
-  if (path === '/chest-open' && req.method === 'POST') {
+  if ((path === '/ad-reward' || path === '/chest-reward') && req.method === 'POST') {
     handleAdHttp(req, res, path);
     return;
   }
@@ -809,6 +872,28 @@ const memoryFriendRequests = new Map();
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
+});
+
+// --- BOT SİSTEMİ (bot_manager.js) ---
+const botSystem = createBotSystem({
+  getDb: () => db,
+  WebSocket,
+  randomUUID,
+  economy,
+  rooms,
+  SLOT_COUNT,
+  INTRO_DELAY_MS,
+  emojis: [...GAME_EMOJIS],
+  TimestampFromMillis,
+  ServerTimestamp,
+  createMatchRoom,
+  handleGameAction,
+  broadcastRoomState,
+  removeFromQueue,
+  isQueued: (entry) => matchmakingQueue.includes(entry),
+});
+botSystem.init().catch((err) => {
+  console.error(`[🤖 BOT] Havuz hazırlanamadı: ${err.message}`);
 });
 
 function shuffleArray(arr) {
@@ -1022,6 +1107,9 @@ function broadcastRoomState(room, eventMeta = null) {
       event: eventMeta,
     });
   });
+
+  // Botlu odada sıra bottaysa bot hamlesini planlar.
+  botSystem.onRoomBroadcast(room, eventMeta);
 }
 
 async function handleSendEmoji(ws, data) {
@@ -1109,6 +1197,7 @@ async function finishMatch(room, winnerId, reason) {
   if (!room || room.isFinished) return;
   room.isFinished = true;
   room.finishReason = reason;
+  botSystem.onRoomFinished(room);
 
   if (room.timer) {
     clearTimeout(room.timer);
@@ -2179,7 +2268,9 @@ async function handleFindMatch(ws, request) {
 
     if (ws.readyState !== WebSocket.OPEN) return;
 
-    matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
+    const queueEntry = { ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() };
+    matchmakingQueue.push(queueEntry);
+    botSystem.scheduleFallback(queueEntry);
     safeSend(ws, {
       type: 'SEARCHING',
       coin: profile.coin,

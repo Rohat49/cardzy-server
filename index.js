@@ -53,6 +53,15 @@ const AD_GOLD_LIMIT_LOW = 2;
 const AD_GOLD_LIMIT_MID = 1;
 const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
 
+// --- GÜNLÜK SANDIK (ELMAS & ALTIN) AYARLARI ---
+// Sunucu ortam değişkenlerinden (env) kolayca değiştirilebilir:
+// Günde toplam 3 hak: 2 kez Elmas (tek seferde en fazla 3 elmas), 1 kez Altın
+const CHEST_DAILY_LIMIT = Number(process.env.CHEST_DAILY_LIMIT) || 3;
+const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1;
+const CHEST_DIAMOND_MAX = Math.min(3, Number(process.env.CHEST_DIAMOND_MAX) || 3);
+const CHEST_GOLD_REWARD = Number(process.env.CHEST_GOLD_REWARD) || 120;
+const CHEST_MIN_INTERVAL_MS = 10 * 1000;
+
 // --- HAFTALIK ALTIN LİG TABLOSU ---
 const LEAGUES = [
   { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
@@ -550,11 +559,145 @@ async function claimAdGoldReward(uid) {
   });
 }
 
+// ===========================================================================
+// GÜNLÜK SANDIK SİSTEMİ (3 hak: 2 kez Elmas [max 3], 1 kez Altın)
+// ===========================================================================
+
+function buildDailyChestPlan() {
+  // 2 Elmas + 1 Altın haklarını karıştırarak günlük sırayı oluşturur
+  const plan = ['DIAMOND', 'DIAMOND', 'GOLD'];
+  for (let i = plan.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [plan[i], plan[j]] = [plan[j], plan[i]];
+  }
+  return plan;
+}
+
+function rollDiamondChestAmount() {
+  const min = Math.max(1, Math.min(CHEST_DIAMOND_MIN, CHEST_DIAMOND_MAX));
+  const max = Math.max(min, Math.min(3, CHEST_DIAMOND_MAX));
+  return Math.floor(min + Math.random() * (max - min + 1));
+}
+
+async function getChestStatus(uid) {
+  const today = turkeyDateKey();
+  const profile = await loadPlayerProfile(uid);
+  let raw = profile;
+  if (db) {
+    const snap = await db.collection('users').doc(profile.docId).get();
+    raw = snap.data() || {};
+  }
+  const used = raw.chestDate === today
+    ? Math.max(0, Number(raw.chestCount) || 0)
+    : 0;
+  const remaining = Math.max(0, CHEST_DAILY_LIMIT - used);
+  return {
+    dailyLimit: CHEST_DAILY_LIMIT,
+    usedToday: used,
+    remaining,
+    diamondMax: CHEST_DIAMOND_MAX,
+    goldReward: CHEST_GOLD_REWARD,
+  };
+}
+
+async function openDailyChest(uid) {
+  if (uidIsAlreadyPlaying(uid)) throw new Error('CHEST_IN_MATCH');
+  const now = Date.now();
+  const today = turkeyDateKey(now);
+
+  if (!db) {
+    const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
+    const isToday = profile.chestDate === today;
+    const used = isToday ? Math.max(0, Number(profile.chestCount) || 0) : 0;
+    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_DAILY_LIMIT');
+    if (now - (Number(profile.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
+      throw new Error('CHEST_TOO_FAST');
+    }
+
+    const plan = isToday && Array.isArray(profile.chestDailyPlan) && profile.chestDailyPlan.length === CHEST_DAILY_LIMIT
+      ? profile.chestDailyPlan
+      : buildDailyChestPlan();
+
+    const rewardType = plan[used] || 'DIAMOND';
+    const amount = rewardType === 'DIAMOND' ? rollDiamondChestAmount() : CHEST_GOLD_REWARD;
+
+    if (rewardType === 'DIAMOND') {
+      profile.diamond = Math.max(0, Number(profile.diamond) || 0) + amount;
+    } else {
+      profile.coin = Math.max(0, Number(profile.coin) || 0) + amount;
+    }
+
+    profile.chestDate = today;
+    profile.chestCount = used + 1;
+    profile.chestLastMs = now;
+    profile.chestDailyPlan = plan;
+    memoryUserStore.set(uid, profile);
+
+    return {
+      rewardType,
+      amount,
+      currentCoins: profile.coin,
+      currentDiamonds: profile.diamond,
+      remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
+    };
+  }
+
+  const profile = await loadPlayerProfile(uid);
+  const ref = db.collection('users').doc(profile.docId);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.data();
+    if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+
+    const isToday = data.chestDate === today;
+    const used = isToday ? Math.max(0, Number(data.chestCount) || 0) : 0;
+
+    if (used >= CHEST_DAILY_LIMIT) throw new Error('CHEST_DAILY_LIMIT');
+    if (now - (Number(data.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
+      throw new Error('CHEST_TOO_FAST');
+    }
+
+    const plan = isToday && Array.isArray(data.chestDailyPlan) && data.chestDailyPlan.length === CHEST_DAILY_LIMIT
+      ? data.chestDailyPlan
+      : buildDailyChestPlan();
+
+    const rewardType = plan[used] || 'DIAMOND';
+    const amount = rewardType === 'DIAMOND' ? rollDiamondChestAmount() : CHEST_GOLD_REWARD;
+
+    const currentCoins = Math.max(0, Number(data.coin) || 0);
+    const currentDiamonds = Math.max(0, Number(data.diamond) || 0);
+    const nextCoins = rewardType === 'GOLD' ? currentCoins + amount : currentCoins;
+    const nextDiamonds = rewardType === 'DIAMOND' ? currentDiamonds + amount : currentDiamonds;
+
+    tx.set(ref, {
+      coin: nextCoins,
+      diamond: nextDiamonds,
+      chestDate: today,
+      chestCount: used + 1,
+      chestLastMs: now,
+      chestDailyPlan: plan,
+      lastChestAt: ServerTimestamp(),
+    }, { merge: true });
+
+    return {
+      rewardType,
+      amount,
+      currentCoins: nextCoins,
+      currentDiamonds: nextDiamonds,
+      remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
+    };
+  });
+}
+
 const AD_ERROR_MESSAGES = {
   AD_REWARD_NOT_ELIGIBLE: 'Şu an reklam ödülü için uygun değilsin.',
   AD_REWARD_LIMIT: 'Bugünkü reklam hakkın doldu.',
   AD_REWARD_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
   AD_REWARD_IN_MATCH: 'Maç sırasında ödül alınamaz.',
+  CHEST_DAILY_LIMIT: 'Bugünkü sandık hakkın doldu.',
+  CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
+  CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
 };
 
 function sendJson(res, status, body) {
@@ -592,6 +735,19 @@ async function handleAdHttp(req, res, path) {
       return;
     }
 
+    if (path === '/chest-status') {
+      const status = await getChestStatus(uid);
+      sendJson(res, 200, { ok: true, ...status });
+      return;
+    }
+
+    if (path === '/chest-open') {
+      const chestResult = await openDailyChest(uid);
+      console.log(`[🎁 SANDIK ÖDÜLÜ] ${uid} +${chestResult.amount} ${chestResult.rewardType} (kalan hak: ${chestResult.remaining})`);
+      sendJson(res, 200, { ok: true, ...chestResult });
+      return;
+    }
+
     const result = await claimAdGoldReward(uid);
     console.log(`[📺 REKLAM ÖDÜLÜ] ${uid} +${result.reward} altın -> ${result.currentCoins} (kalan hak: ${result.remaining})`);
     sendJson(res, 200, { ok: true, ...result });
@@ -625,6 +781,16 @@ const server = http.createServer((req, res) => {
   }
 
   if (path === '/ad-reward' && req.method === 'POST') {
+    handleAdHttp(req, res, path);
+    return;
+  }
+
+  if (path === '/chest-status' && req.method === 'GET') {
+    handleAdHttp(req, res, path);
+    return;
+  }
+
+  if (path === '/chest-open' && req.method === 'POST') {
     handleAdHttp(req, res, path);
     return;
   }

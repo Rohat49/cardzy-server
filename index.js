@@ -74,7 +74,8 @@ const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
 const CHEST_DAILY_LIMIT = 3;
 const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1; // sandıktan en az elmas
 const CHEST_DIAMOND_MAX = Number(process.env.CHEST_DIAMOND_MAX) || 3; // sandıktan en çok elmas
-const CHEST_GOLD_REWARD = Number(process.env.CHEST_GOLD_REWARD) || 0; // istersen sandıktan ekstra altın (0 = yok)
+const CHEST_GOLD_MIN = Number(process.env.CHEST_GOLD_MIN) || 50; // sandıktan en az altın
+const CHEST_GOLD_MAX = Number(process.env.CHEST_GOLD_MAX) || 150; // sandıktan en çok altın
 const CHEST_MIN_INTERVAL_MS = 10 * 1000; // arka arkaya istek koruması
 
 // --- HAFTALIK ALTIN LİG TABLOSU ---
@@ -718,12 +719,18 @@ function rollChestDiamonds() {
   return min + Math.floor(Math.random() * (max - min + 1));
 }
 
+function rollChestGold() {
+  const min = Math.max(0, CHEST_GOLD_MIN);
+  const max = Math.max(min, CHEST_GOLD_MAX);
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
 async function claimChestReward(uid) {
   if (uidIsAlreadyPlaying(uid)) throw new Error('CHEST_IN_MATCH');
   const now = Date.now();
   const today = turkeyDateKey(now);
   const diamonds = rollChestDiamonds();
-  const gold = Math.max(0, CHEST_GOLD_REWARD);
+  const gold = rollChestGold();
 
   if (!db) {
     const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));

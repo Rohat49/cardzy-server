@@ -10,7 +10,6 @@ const { randomUUID } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
 const { getNextFriendsLevels } = require('./friends_match_flow');
-const botEngine = require('./bot_engine');
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
@@ -18,7 +17,6 @@ const MAX_NAME_LENGTH = 16;
 const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
 const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
 const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
-const BOT_MATCH_WAIT_MS = Number(process.env.BOT_MATCH_WAIT_MS) || 6500; // 6.5 sn rakip bulunmazsa bot gelir
 const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
 const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
@@ -285,11 +283,8 @@ async function settleMatch(room, winnerId, reason) {
   const durationSeconds = Math.max(0, Math.floor((Date.now() - room.startedAt) / 1000));
   const byUid = {};
 
-  // Bot maçlarında yalnızca gerçek oyuncuyu kaydet; bot sıralamaya ve DB'ye girmez.
-  const humanEntries = entries.filter(({ player }) => !player.isBot);
-
   if (!db) {
-    for (const entry of humanEntries) {
+    for (const entry of entries) {
       const profile = memoryUserStore.get(entry.player.uid) || entry.player.profile;
       const beforeCoins = Number(profile.coin) || 0;
       const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && entry.result === 'LOSS';
@@ -320,24 +315,24 @@ async function settleMatch(room, winnerId, reason) {
     const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
     if (ledger.exists && cachedEconomy) return cachedEconomy;
 
-    const indexRefs = humanEntries.map(({ player }) =>
+    const indexRefs = entries.map(({ player }) =>
       db.collection('_player_index').doc(player.uid),
     );
     const indexSnapshots = await Promise.all(indexRefs.map((ref) => tx.get(ref)));
-    const refs = humanEntries.map(({ player }, index) => {
+    const refs = entries.map(({ player }, index) => {
       const playerId = indexSnapshots[index].data()?.playerId || player.docId;
       return db.collection('users').doc(playerId);
     });
     const snapshots = await Promise.all(refs.map((ref) => tx.get(ref)));
     const profiles = snapshots.map((snap, index) => {
-      if (!snap.exists || snap.data()?.uid !== humanEntries[index].player.uid) {
+      if (!snap.exists || snap.data()?.uid !== entries[index].player.uid) {
         throw new Error('PLAYER_PROFILE_NOT_FOUND');
       }
       return snap.data();
     });
     const updated = [];
-    for (let i = 0; i < humanEntries.length; i += 1) {
-      const { player, opponent, result } = humanEntries[i];
+    for (let i = 0; i < entries.length; i += 1) {
+      const { player, opponent, result } = entries[i];
       const data = profiles[i];
       const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
       const beforeCoins = Math.max(0, Number(data.coin) || 0);
@@ -352,7 +347,7 @@ async function settleMatch(room, winnerId, reason) {
         result,
         durationSeconds,
         opponentUid: opponent.uid,
-        opponentRating: Number(opponent.playerSkillRating) || 1000,
+        opponentRating: Number(profiles[1 - i].playerSkillRating) || 1000,
         abandoned: isAbandoned,
       });
       stats.winStreak = nextStreak;
@@ -405,7 +400,6 @@ async function settleMatch(room, winnerId, reason) {
       matchSource: room.matchSource || 'matchmaking',
       gameMode: room.gameMode || 'classic',
       privateRoomId: room.privateRoomId || null,
-      vsBot: entries.some((e) => e.player.isBot),
       reason,
       startedAt: TimestampFromMillis(room.startedAt),
       durationSeconds,
@@ -419,7 +413,6 @@ async function settleMatch(room, winnerId, reason) {
 async function unchangedMatchEconomy(room) {
   const result = {};
   for (const player of Object.values(room.players)) {
-    if (player.isBot) continue;
     let currentCoins = Number(player.startingCoins) || 0;
     if (db && player.uid) {
       try {
@@ -760,12 +753,6 @@ function scheduleTurnTimer(room, extraDelayMs = 0) {
   room.turnTimer = setTimeout(() => {
     handleTurnTimeout(room.roomId);
   }, duration);
-
-  botEngine.scheduleBotTurnIfNeeded(
-    room,
-    { handleGameAction, broadcastRoomState },
-    extraDelayMs,
-  );
 }
 
 function handleTurnTimeout(roomId) {
@@ -964,12 +951,6 @@ async function finishMatch(room, winnerId, reason) {
   if (room.turnTimer) {
     clearTimeout(room.turnTimer);
     room.turnTimer = null;
-  }
-  for (const p of Object.values(room.players)) {
-    if (p.botActionTimer) {
-      clearTimeout(p.botActionTimer);
-      p.botActionTimer = null;
-    }
   }
 
   const playerIds = Object.keys(room.players);
@@ -2032,25 +2013,7 @@ async function handleFindMatch(ws, request) {
 
     if (ws.readyState !== WebSocket.OPEN) return;
 
-    const queueEntry = {
-      ws,
-      playerName,
-      uid: ws.uid,
-      profile,
-      queuedAt: Date.now(),
-      botTimer: null,
-    };
-
-    queueEntry.botTimer = setTimeout(() => {
-      const idx = matchmakingQueue.findIndex((p) => p.ws.id === ws.id);
-      if (idx === -1 || ws.readyState !== WebSocket.OPEN || ws.roomId) return;
-      const [humanPlayer] = matchmakingQueue.splice(idx, 1);
-      const botPlayer = botEngine.createVirtualBot(humanPlayer);
-      console.log(`[🤖 BOT EŞLEŞME] ${humanPlayer.playerName} (${humanPlayer.profile.leagueTier}) <-> ${botPlayer.playerName}`);
-      createMatchRoom(humanPlayer, botPlayer);
-    }, BOT_MATCH_WAIT_MS);
-
-    matchmakingQueue.push(queueEntry);
+    matchmakingQueue.push({ ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() });
     safeSend(ws, {
       type: 'SEARCHING',
       coin: profile.coin,
@@ -2078,8 +2041,6 @@ function tryMatch() {
 
     const player2 = matchmakingQueue.splice(highIndex, 1)[0];
     const player1 = matchmakingQueue.splice(lowIndex, 1)[0];
-    if (player1?.botTimer) clearTimeout(player1.botTimer);
-    if (player2?.botTimer) clearTimeout(player2.botTimer);
 
     if (player1 && player2) {
       createMatchRoom(player1, player2);
@@ -2126,7 +2087,6 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         profileFrame: p1.profile.profileFrame || 'default',
         uid: p1.profile.uid || '',
         docId: p1.profile.docId,
-        isBot: Boolean(p1.isBot),
         startingCoins: Number(p1.profile.coin) || 0,
         playerSkillRating: p1.profile.playerSkillRating || 1000,
         careerWinStreak: p1.profile.winStreak || 0,
@@ -2147,7 +2107,6 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         profileFrame: p2.profile.profileFrame || 'default',
         uid: p2.profile.uid || '',
         docId: p2.profile.docId,
-        isBot: Boolean(p2.isBot),
         startingCoins: Number(p2.profile.coin) || 0,
         playerSkillRating: p2.profile.playerSkillRating || 1000,
         careerWinStreak: p2.profile.winStreak || 0,
@@ -2180,13 +2139,6 @@ function createMatchRoom(p1, p2, privateConfig = null) {
 
   sendMatchFound(p1.ws, p2.ws, roomState);
   sendMatchFound(p2.ws, p1.ws, roomState);
-
-  botEngine.scheduleBotTurnIfNeeded(
-    roomState,
-    { handleGameAction, broadcastRoomState },
-    INTRO_DELAY_MS,
-  );
-
   return roomState;
 }
 
@@ -2685,8 +2637,6 @@ function handleGameAction(ws, data) {
 }
 
 function removeFromQueue(ws) {
-  const found = matchmakingQueue.find((p) => p.ws.id === ws.id);
-  if (found?.botTimer) clearTimeout(found.botTimer);
   matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
 }
 
@@ -2703,12 +2653,6 @@ function handleDisconnectInRoom(ws, reason = 'OPPONENT_LEFT') {
   } else {
     if (room.timer) clearTimeout(room.timer);
     if (room.turnTimer) clearTimeout(room.turnTimer);
-    for (const p of Object.values(room.players)) {
-      if (p.botActionTimer) {
-        clearTimeout(p.botActionTimer);
-        p.botActionTimer = null;
-      }
-    }
     rooms.delete(room.roomId);
   }
 }

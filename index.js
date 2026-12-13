@@ -71,6 +71,7 @@ const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
 
 // --- GÜNLÜK SANDIK (ÖDÜLLÜ REKLAM) AYARLARI ---
 // Oyuncu günde en fazla 3 kez ödüllü reklam izleyip sandık açabilir.
+// Her sandıktan YA elmas YA DA altın çıkar (ikisi birden verilmez).
 const CHEST_DAILY_LIMIT = 3;
 const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1; // sandıktan en az elmas
 const CHEST_DIAMOND_MAX = Number(process.env.CHEST_DIAMOND_MAX) || 3; // sandıktan en çok elmas
@@ -720,7 +721,7 @@ function rollChestDiamonds() {
 }
 
 function rollChestGold() {
-  const min = Math.max(0, CHEST_GOLD_MIN);
+  const min = Math.max(1, CHEST_GOLD_MIN);
   const max = Math.max(min, CHEST_GOLD_MAX);
   return min + Math.floor(Math.random() * (max - min + 1));
 }
@@ -729,8 +730,9 @@ async function claimChestReward(uid) {
   if (uidIsAlreadyPlaying(uid)) throw new Error('CHEST_IN_MATCH');
   const now = Date.now();
   const today = turkeyDateKey(now);
-  const diamonds = rollChestDiamonds();
-  const gold = rollChestGold();
+  const giveDiamond = Math.random() < 0.5;
+  const diamonds = giveDiamond ? rollChestDiamonds() : 0;
+  const gold = giveDiamond ? 0 : rollChestGold();
 
   if (!db) {
     const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
@@ -741,8 +743,12 @@ async function claimChestReward(uid) {
     if (now - (Number(profile.chestLastMs) || 0) < CHEST_MIN_INTERVAL_MS) {
       throw new Error('CHEST_TOO_FAST');
     }
-    profile.diamond = Math.max(0, Number(profile.diamond) || 0) + diamonds;
-    if (gold > 0) profile.coin = Math.max(0, Number(profile.coin) || 0) + gold;
+    if (diamonds > 0) {
+      profile.diamond = Math.max(0, Number(profile.diamond) || 0) + diamonds;
+    }
+    if (gold > 0) {
+      profile.coin = Math.max(0, Number(profile.coin) || 0) + gold;
+    }
     profile.chestDate = today;
     profile.chestCount = used + 1;
     profile.chestLastMs = now;
@@ -750,7 +756,7 @@ async function claimChestReward(uid) {
     return {
       diamonds,
       gold,
-      currentDiamonds: profile.diamond,
+      currentDiamonds: Math.max(0, Number(profile.diamond) || 0),
       remaining: Math.max(0, CHEST_DAILY_LIMIT - (used + 1)),
     };
   }
@@ -771,14 +777,15 @@ async function claimChestReward(uid) {
       throw new Error('CHEST_TOO_FAST');
     }
 
-    const nextDiamonds = Math.max(0, Number(data.diamond) || 0) + diamonds;
+    const currentDiamonds = Math.max(0, Number(data.diamond) || 0);
+    const nextDiamonds = diamonds > 0 ? currentDiamonds + diamonds : currentDiamonds;
     const update = {
-      diamond: nextDiamonds,
       chestDate: today,
       chestCount: used + 1,
       chestLastMs: now,
       lastChestAt: ServerTimestamp(),
     };
+    if (diamonds > 0) update.diamond = nextDiamonds;
     if (gold > 0) update.coin = Math.max(0, Number(data.coin) || 0) + gold;
     tx.set(ref, update, { merge: true });
 
@@ -838,7 +845,7 @@ async function handleAdHttp(req, res, path) {
 
     if (path === '/chest-reward') {
       const chest = await claimChestReward(uid);
-      console.log(`[🎁 SANDIK] ${uid} +${chest.diamonds} elmas${chest.gold > 0 ? ` +${chest.gold} altın` : ''} (kalan hak: ${chest.remaining})`);
+      console.log(`[🎁 SANDIK] ${uid} ${chest.diamonds > 0 ? `+${chest.diamonds} elmas` : `+${chest.gold} altın`} (kalan hak: ${chest.remaining})`);
       sendJson(res, 200, { ok: true, ...chest });
       return;
     }

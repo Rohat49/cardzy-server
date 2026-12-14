@@ -6,7 +6,7 @@ const admin = require('firebase-admin');
 const { getApps, initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
 const { getAuth } = require('firebase-admin/auth');
-const { randomUUID } = require('crypto');
+const { randomUUID, createHash, createSign } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
 const { getNextFriendsLevels } = require('./friends_match_flow');
@@ -48,6 +48,20 @@ const PROFILE_FRAME_IDS = new Set([
   'train',
 ]);
 
+// --- MAĞAZA ÜRÜN KATALOĞU VE GOOGLE PLAY AYARLARI ---
+const ANDROID_PACKAGE_NAME = process.env.ANDROID_PACKAGE_NAME || 'com.kodvana.cardzy';
+
+const STORE_CATALOG = Object.freeze({
+  cardzy_gold_360000: { type: 'coin', amount: 360000 },
+  cardzy_gold_120000: { type: 'coin', amount: 120000 },
+  cardzy_gold_40000: { type: 'coin', amount: 40000 },
+  cardzy_gold_18000: { type: 'coin', amount: 18000 },
+  cardzy_diamond_3000: { type: 'diamond', amount: 3000 },
+  cardzy_diamond_1320: { type: 'diamond', amount: 1320 },
+  cardzy_diamond_520: { type: 'diamond', amount: 520 },
+  cardzy_diamond_240: { type: 'diamond', amount: 240 },
+});
+
 // --- KLASİK MOD EKONOMİ SABİTLERİ ---
 const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
 const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
@@ -59,25 +73,20 @@ const AD_POLICY_CONFIG = Object.freeze({
 });
 
 // --- REKLAMLA ALTIN (KURPİYER) AYARLARI ---
-// Altın < 1000          -> günde 2 reklam hakkı
-// 1000 <= altın < 10000 -> günde 1 reklam hakkı
-// Altın >= 10000        -> hak yok
-const AD_GOLD_REWARD = Number(process.env.AD_GOLD_REWARD) || 150; // reklam başına verilen altın
+const AD_GOLD_REWARD = Number(process.env.AD_GOLD_REWARD) || 150;
 const AD_GOLD_LOW_THRESHOLD = 1000;
 const AD_GOLD_HIGH_THRESHOLD = 10000;
 const AD_GOLD_LIMIT_LOW = 2;
 const AD_GOLD_LIMIT_MID = 1;
-const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000; // arka arkaya istek koruması
+const AD_GOLD_MIN_INTERVAL_MS = 15 * 1000;
 
 // --- GÜNLÜK SANDIK (ÖDÜLLÜ REKLAM) AYARLARI ---
-// Oyuncu günde en fazla 3 kez ödüllü reklam izleyip sandık açabilir.
-// Her sandıktan YA elmas YA DA altın çıkar (ikisi birden verilmez).
 const CHEST_DAILY_LIMIT = 3;
-const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1; // sandıktan en az elmas
-const CHEST_DIAMOND_MAX = Number(process.env.CHEST_DIAMOND_MAX) || 3; // sandıktan en çok elmas
-const CHEST_GOLD_MIN = Number(process.env.CHEST_GOLD_MIN) || 50; // sandıktan en az altın
-const CHEST_GOLD_MAX = Number(process.env.CHEST_GOLD_MAX) || 150; // sandıktan en çok altın
-const CHEST_MIN_INTERVAL_MS = 10 * 1000; // arka arkaya istek koruması
+const CHEST_DIAMOND_MIN = Number(process.env.CHEST_DIAMOND_MIN) || 1;
+const CHEST_DIAMOND_MAX = Number(process.env.CHEST_DIAMOND_MAX) || 3;
+const CHEST_GOLD_MIN = Number(process.env.CHEST_GOLD_MIN) || 50;
+const CHEST_GOLD_MAX = Number(process.env.CHEST_GOLD_MAX) || 150;
+const CHEST_MIN_INTERVAL_MS = 10 * 1000;
 
 // --- HAFTALIK ALTIN LİG TABLOSU ---
 const LEAGUES = [
@@ -298,7 +307,6 @@ async function loadPlayerProfile(uid) {
 }
 
 async function settleMatch(room, winnerId, reason) {
-  // Botlu maçlarda bot, users koleksiyonunda olmadığı için ayrı hesaplanır.
   if (Object.values(room.players).some((p) => p.isBot)) {
     return settleBotMatch(room, winnerId, reason);
   }
@@ -440,7 +448,6 @@ async function settleMatch(room, winnerId, reason) {
   });
 }
 
-// --- BOTLU MAÇ SONUCU: sadece gerçek oyuncunun profili/altını güncellenir ---
 async function settleBotMatch(room, winnerId, reason) {
   const entries = Object.keys(room.players).map((id) => ({ id, player: room.players[id] }));
   const human = entries.find((e) => !e.player.isBot);
@@ -608,7 +615,6 @@ async function unchangedMatchEconomy(room) {
 // KURPİYER: REKLAMLA ALTIN SİSTEMİ (sunucu tarafı kontrol)
 // ===========================================================================
 
-// Günlük hak sayacı Türkiye saatine (UTC+3) göre sıfırlanır.
 function turkeyDateKey(nowMs = Date.now()) {
   return new Date(nowMs + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
@@ -868,6 +874,201 @@ async function handleAdHttp(req, res, path) {
   }
 }
 
+// ===========================================================================
+// MAĞAZA: GOOGLE PLAY SATIN ALMA DOĞRULAMA (EK PAKET GEREKTİRMEZ)
+// ===========================================================================
+
+let cachedGoogleAccessToken = { token: null, expiresAt: 0 };
+
+function base64UrlEncode(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function getGooglePlayAccessToken() {
+  const now = Date.now();
+  if (cachedGoogleAccessToken.token && cachedGoogleAccessToken.expiresAt - 60000 > now) {
+    return cachedGoogleAccessToken.token;
+  }
+
+  if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    throw new Error('SERVICE_ACCOUNT_MISSING');
+  }
+  const credentials = parseServiceAccountEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const iat = Math.floor(now / 1000);
+  const exp = iat + 3600;
+
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payload = base64UrlEncode(JSON.stringify({
+    iss: credentials.client_email,
+    scope: 'https://www.googleapis.com/auth/androidpublisher',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat,
+    exp,
+  }));
+
+  const signingInput = `${header}.${payload}`;
+  const signer = createSign('RSA-SHA256');
+  signer.update(signingInput);
+  const signature = base64UrlEncode(signer.sign(credentials.private_key));
+  const jwt = `${signingInput}.${signature}`;
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`,
+  });
+
+  if (!tokenRes.ok) {
+    const errText = await tokenRes.text();
+    throw new Error(`GOOGLE_OAUTH_FAILED_${tokenRes.status}: ${errText}`);
+  }
+
+  const tokenData = await tokenRes.json();
+  cachedGoogleAccessToken = {
+    token: tokenData.access_token,
+    expiresAt: now + (Number(tokenData.expires_in) || 3600) * 1000,
+  };
+  return tokenData.access_token;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 32 * 1024) {
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+      }
+    });
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch (e) {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function verifyAndroidPurchaseWithGoogle(productId, purchaseToken) {
+  const accessToken = await getGooglePlayAccessToken();
+  const url = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(ANDROID_PACKAGE_NAME)}/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(purchaseToken)}`;
+
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`GOOGLE_PLAY_VERIFY_HTTP_${response.status}: ${errText}`);
+  }
+
+  const data = await response.json();
+  if (data?.purchaseState !== 0) {
+    throw new Error('PURCHASE_NOT_COMPLETED');
+  }
+  return data;
+}
+
+async function handleVerifyPurchaseHttp(req, res) {
+  let uid;
+  try {
+    uid = await authenticateHttpRequest(req);
+  } catch (err) {
+    sendJson(res, 401, {
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Oturum doğrulanamadı.',
+    });
+    return;
+  }
+
+  try {
+    const body = await readJsonBody(req);
+    const productId = String(body.productId || '').trim();
+    const purchaseToken = String(body.purchaseToken || '').trim();
+    const platform = String(body.platform || 'android').trim();
+
+    const catalogItem = STORE_CATALOG[productId];
+    if (!catalogItem) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'INVALID_PRODUCT',
+        message: 'Geçersiz ürün kimliği.',
+      });
+      return;
+    }
+    if (!purchaseToken) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'MISSING_TOKEN',
+        message: 'Satın alma fişi eksik.',
+      });
+      return;
+    }
+
+    if (platform === 'android') {
+      await verifyAndroidPurchaseWithGoogle(productId, purchaseToken);
+    }
+
+    if (!db) {
+      sendJson(res, 503, {
+        ok: false,
+        code: 'DB_UNAVAILABLE',
+        message: 'Veritabanı hazır değil.',
+      });
+      return;
+    }
+
+    const tokenHash = createHash('sha256').update(purchaseToken).digest('hex');
+    const purchaseRef = db.collection('processedPurchases').doc(tokenHash);
+    const profile = await loadPlayerProfile(uid);
+    const userRef = db.collection('users').doc(profile.docId);
+
+    const updatedBalance = await db.runTransaction(async (tx) => {
+      const existingPurchase = await tx.get(purchaseRef);
+      if (existingPurchase.exists) {
+        throw new Error('ALREADY_PROCESSED');
+      }
+
+      const userSnap = await tx.get(userRef);
+      const userData = userSnap.data() || {};
+      const field = catalogItem.type;
+      const currentVal = Math.max(0, Number(userData[field]) || 0);
+      const nextVal = currentVal + catalogItem.amount;
+
+      tx.set(purchaseRef, {
+        uid,
+        productId,
+        platform,
+        type: catalogItem.type,
+        amount: catalogItem.amount,
+        processedAt: ServerTimestamp(),
+      });
+
+      tx.set(userRef, { [field]: nextVal }, { merge: true });
+      return { [field]: nextVal };
+    });
+
+    console.log(`[💳 SATIN ALMA] ${uid} -> ${productId} (+${catalogItem.amount} ${catalogItem.type})`);
+    sendJson(res, 200, { ok: true, added: catalogItem, balance: updatedBalance });
+  } catch (err) {
+    if (err.message === 'ALREADY_PROCESSED') {
+      sendJson(res, 200, { ok: true, alreadyProcessed: true });
+      return;
+    }
+    console.error(`[💳 SATIN ALMA HATA] (${uid}): ${err.message}`);
+    sendJson(res, 400, {
+      ok: false,
+      code: 'VERIFY_FAILED',
+      message: 'Satın alma doğrulanamadı.',
+    });
+  }
+}
+
 const server = http.createServer((req, res) => {
   const path = (req.url || '').split('?')[0];
 
@@ -884,6 +1085,11 @@ const server = http.createServer((req, res) => {
 
   if ((path === '/ad-reward' || path === '/chest-reward') && req.method === 'POST') {
     handleAdHttp(req, res, path);
+    return;
+  }
+
+  if (path === '/verify-purchase' && req.method === 'POST') {
+    handleVerifyPurchaseHttp(req, res);
     return;
   }
 
@@ -1137,7 +1343,6 @@ function broadcastRoomState(room, eventMeta = null) {
     });
   });
 
-  // Botlu odada sıra bottaysa bot hamlesini planlar.
   botSystem.onRoomBroadcast(room, eventMeta);
 }
 

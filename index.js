@@ -88,14 +88,37 @@ const CHEST_GOLD_MIN = Number(process.env.CHEST_GOLD_MIN) || 50;
 const CHEST_GOLD_MAX = Number(process.env.CHEST_GOLD_MAX) || 150;
 const CHEST_MIN_INTERVAL_MS = 10 * 1000;
 
-// --- HAFTALIK ALTIN LİG TABLOSU ---
+// --- HAFTALIK LİG TABLOSU (PERFORMANS + EKONOMİ HEDEFLERİ) ---
 const LEAGUES = [
-  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, medalWebp: '' },
-  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, medalWebp: '' },
-  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, medalWebp: '' },
-  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, medalWebp: '' },
-  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, medalWebp: '' },
+  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, targetScore: 500, medalWebp: '' },
+  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, targetScore: 1500, medalWebp: '' },
+  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, targetScore: 3500, medalWebp: '' },
+  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, targetScore: 7000, medalWebp: '' },
+  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, targetScore: 15000, medalWebp: '' },
 ];
+
+// --- BİLEŞİK LİG PUANI FORMÜLÜ (EMEK + SERİ + ELO + ALTIN DENGESİ) ---
+function calculateLeagueScore(data = {}) {
+  const coin = Math.max(0, Number(data.coin) || 0);
+  const totalMatches = Math.max(0, Number(data.totalMatches) || 0);
+  const totalWins = Math.max(0, Number(data.totalWins) || 0);
+  const winStreak = Math.max(0, Number(data.winStreak) || 0);
+  const consecutiveWins = Math.max(0, Number(data.consecutiveWins) || 0);
+  const skillRating = Math.max(0, Number(data.playerSkillRating) || 1000);
+  const abandoned = Math.max(0, Number(data.gamesAbandoned) || 0);
+
+  const activityPoints = totalMatches * 12;
+  const winPoints = totalWins * 45;
+  const streakPoints = (winStreak * 35) + (consecutiveWins * 15);
+  const skillPoints = Math.max(0, skillRating - 1000) * 1.5;
+  const coinPoints = Math.sqrt(coin) * 4;
+  const abandonPenalty = abandoned * 30;
+
+  return Math.max(
+    0,
+    Math.round(activityPoints + winPoints + streakPoints + skillPoints + coinPoints - abandonPenalty),
+  );
+}
 
 // --- FIREBASE ADMIN / FIRESTORE BAŞLATMA ---
 let db = null;
@@ -194,9 +217,11 @@ function getCurrentWeekKey(nowMs = Date.now()) {
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
-function calculateBracketRank(coins, leagueConfig) {
-  const target = leagueConfig.targetCoins;
-  const ratio = Math.max(0, Math.min(1.25, coins / target));
+function calculateBracketRank(scoreOrCoins, leagueConfig, useScore = true) {
+  const target = useScore
+    ? (leagueConfig.targetScore || 500)
+    : leagueConfig.targetCoins;
+  const ratio = Math.max(0, Math.min(1.25, scoreOrCoins / target));
   const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
   return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
 }
@@ -220,6 +245,7 @@ async function loadPlayerProfile(uid) {
       leagueWeekKey: currentWeek,
       playerSkillRating: 1000,
     };
+    existing.leagueScore = calculateLeagueScore(existing);
     memoryUserStore.set(uid, existing);
     return existing;
   }
@@ -283,15 +309,23 @@ async function loadPlayerProfile(uid) {
     friends: Array.isArray(raw.friends) ? raw.friends : [],
   };
 
+  profile.leagueScore = calculateLeagueScore(profile);
   const updates = {};
+
+  if (raw.leagueScore !== profile.leagueScore) {
+    updates.leagueScore = profile.leagueScore;
+  }
 
   if (profile.leagueWeekKey !== currentWeek) {
     const currentIdx = getLeagueIndex(profile.leagueTier);
     const currentCfg = LEAGUES[currentIdx];
 
-    if (profile.coin >= currentCfg.targetCoins && currentIdx < LEAGUES.length - 1) {
+    const passedByCoins = profile.coin >= currentCfg.targetCoins;
+    const passedByScore = profile.leagueScore >= (currentCfg.targetScore || 500);
+
+    if ((passedByCoins || passedByScore) && currentIdx < LEAGUES.length - 1) {
       profile.leagueTier = LEAGUES[currentIdx + 1].id;
-      console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
+      console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.leagueScore} puan / ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
     }
     profile.leagueWeekKey = currentWeek;
     updates.leagueTier = profile.leagueTier;
@@ -336,9 +370,11 @@ async function settleMatch(room, winnerId, reason) {
       const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
       const { currentCoins } = coinOutcome;
       Object.assign(profile, stats, { coin: currentCoins });
+      profile.leagueScore = calculateLeagueScore(profile);
       memoryUserStore.set(entry.player.uid, profile);
       byUid[entry.player.uid] = {
         currentCoins,
+        leagueScore: profile.leagueScore,
         ...coinOutcome,
         completedThreeStreak: false,
         ...stats,
@@ -374,12 +410,11 @@ async function settleMatch(room, winnerId, reason) {
       const data = profiles[i];
       const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
       const beforeCoins = Math.max(0, Number(data.coin) || 0);
+      const beforeScore = calculateLeagueScore(data);
       const oldStreak = Math.max(0, Number(data.winStreak) || 0);
       const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
       const coinOutcome = economy.coinsForResult(result, beforeCoins);
       const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
-      const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
-      const newRank = calculateBracketRank(currentCoins, leagueCfg);
       const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && result === 'LOSS';
       const stats = intelligence.recordMatch(data, {
         result,
@@ -389,9 +424,17 @@ async function settleMatch(room, winnerId, reason) {
         abandoned: isAbandoned,
       });
       stats.winStreak = nextStreak;
+      const nextScore = calculateLeagueScore({
+        ...data,
+        ...stats,
+        coin: currentCoins,
+      });
+      const oldRank = calculateBracketRank(beforeScore, leagueCfg, true);
+      const newRank = calculateBracketRank(nextScore, leagueCfg, true);
       const payload = {
         ...stats,
         coin: currentCoins,
+        leagueScore: nextScore,
         leagueTier: data.leagueTier || 'BRONZE',
         lastMatchAt: ServerTimestamp(),
         lastMatchResult: result,
@@ -417,6 +460,8 @@ async function settleMatch(room, winnerId, reason) {
           leagueTier: payload.leagueTier,
           leagueName: leagueCfg.name,
           leagueTargetCoins: leagueCfg.targetCoins,
+          leagueTargetScore: leagueCfg.targetScore,
+          leagueScore: nextScore,
           preMatchCoins: beforeCoins,
           currentCoins,
           netGoldDelta,
@@ -473,11 +518,13 @@ async function settleBotMatch(room, winnerId, reason) {
     });
     const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
     Object.assign(profile, stats, { coin: coinOutcome.currentCoins });
+    profile.leagueScore = calculateLeagueScore(profile);
     memoryUserStore.set(humanUid, profile);
     botSystem.recordMatchResult(bot.player, botResult);
     return {
       [humanUid]: {
         currentCoins: coinOutcome.currentCoins,
+        leagueScore: profile.leagueScore,
         ...coinOutcome,
         completedThreeStreak: false,
         ...stats,
@@ -502,12 +549,11 @@ async function settleBotMatch(room, winnerId, reason) {
 
     const leagueCfg = getLeagueConfig(data.leagueTier || 'BRONZE');
     const beforeCoins = Math.max(0, Number(data.coin) || 0);
+    const beforeScore = calculateLeagueScore(data);
     const oldStreak = Math.max(0, Number(data.winStreak) || 0);
     const nextStreak = humanResult === 'WIN' ? oldStreak + 1 : 0;
     const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
     const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
-    const oldRank = calculateBracketRank(beforeCoins, leagueCfg);
-    const newRank = calculateBracketRank(currentCoins, leagueCfg);
     const stats = intelligence.recordMatch(data, {
       result: humanResult,
       durationSeconds,
@@ -516,9 +562,17 @@ async function settleBotMatch(room, winnerId, reason) {
       abandoned: isAbandoned,
     });
     stats.winStreak = nextStreak;
+    const nextScore = calculateLeagueScore({
+      ...data,
+      ...stats,
+      coin: currentCoins,
+    });
+    const oldRank = calculateBracketRank(beforeScore, leagueCfg, true);
+    const newRank = calculateBracketRank(nextScore, leagueCfg, true);
     const payload = {
       ...stats,
       coin: currentCoins,
+      leagueScore: nextScore,
       leagueTier: data.leagueTier || 'BRONZE',
       lastMatchAt: ServerTimestamp(),
       lastMatchResult: humanResult,
@@ -544,6 +598,8 @@ async function settleBotMatch(room, winnerId, reason) {
       leagueTier: payload.leagueTier,
       leagueName: leagueCfg.name,
       leagueTargetCoins: leagueCfg.targetCoins,
+      leagueTargetScore: leagueCfg.targetScore,
+      leagueScore: nextScore,
       preMatchCoins: beforeCoins,
       currentCoins,
       netGoldDelta,
@@ -585,19 +641,24 @@ async function unchangedMatchEconomy(room) {
   for (const player of Object.values(room.players)) {
     if (player.isBot) continue;
     let currentCoins = Number(player.startingCoins) || 0;
+    let currentScore = 0;
     if (db && player.uid) {
       try {
         const profile = await loadPlayerProfile(player.uid);
         currentCoins = Number(profile.coin) || 0;
+        currentScore = Number(profile.leagueScore) || 0;
       } catch (error) {
         console.warn(`[!] Void maç bakiye okuma hatası (${player.uid}): ${error.message}`);
       }
     } else if (!db && player.uid) {
-      currentCoins = Number(memoryUserStore.get(player.uid)?.coin) || currentCoins;
+      const mem = memoryUserStore.get(player.uid);
+      currentCoins = Number(mem?.coin) || currentCoins;
+      currentScore = Number(mem?.leagueScore) || 0;
     }
     result[player.uid] = {
       settlementConfirmed: true,
       currentCoins,
+      leagueScore: currentScore,
       netGoldDelta: 0,
       goldEarned: 0,
       goldLost: 0,
@@ -675,6 +736,7 @@ async function claimAdGoldReward(uid) {
     profile.adGoldDate = today;
     profile.adGoldCount = used + 1;
     profile.adGoldLastMs = now;
+    profile.leagueScore = calculateLeagueScore(profile);
     memoryUserStore.set(uid, profile);
     return {
       reward: AD_GOLD_REWARD,
@@ -704,8 +766,10 @@ async function claimAdGoldReward(uid) {
     }
 
     const nextCoins = coin + AD_GOLD_REWARD;
+    const nextScore = calculateLeagueScore({ ...data, coin: nextCoins });
     tx.set(ref, {
       coin: nextCoins,
+      leagueScore: nextScore,
       adGoldDate: today,
       adGoldCount: used + 1,
       adGoldLastMs: now,
@@ -754,6 +818,7 @@ async function claimChestReward(uid) {
     }
     if (gold > 0) {
       profile.coin = Math.max(0, Number(profile.coin) || 0) + gold;
+      profile.leagueScore = calculateLeagueScore(profile);
     }
     profile.chestDate = today;
     profile.chestCount = used + 1;
@@ -792,7 +857,11 @@ async function claimChestReward(uid) {
       lastChestAt: ServerTimestamp(),
     };
     if (diamonds > 0) update.diamond = nextDiamonds;
-    if (gold > 0) update.coin = Math.max(0, Number(data.coin) || 0) + gold;
+    if (gold > 0) {
+      const nextCoins = Math.max(0, Number(data.coin) || 0) + gold;
+      update.coin = nextCoins;
+      update.leagueScore = calculateLeagueScore({ ...data, coin: nextCoins });
+    }
     tx.set(ref, update, { merge: true });
 
     return {
@@ -1040,6 +1109,11 @@ async function handleVerifyPurchaseHttp(req, res) {
       const currentVal = Math.max(0, Number(userData[field]) || 0);
       const nextVal = currentVal + catalogItem.amount;
 
+      const userUpdate = { [field]: nextVal };
+      if (field === 'coin') {
+        userUpdate.leagueScore = calculateLeagueScore({ ...userData, coin: nextVal });
+      }
+
       tx.set(purchaseRef, {
         uid,
         productId,
@@ -1049,7 +1123,7 @@ async function handleVerifyPurchaseHttp(req, res) {
         processedAt: ServerTimestamp(),
       });
 
-      tx.set(userRef, { [field]: nextVal }, { merge: true });
+      tx.set(userRef, userUpdate, { merge: true });
       return { [field]: nextVal };
     });
 
@@ -1687,7 +1761,7 @@ wss.on('connection', (ws) => {
               type: 'PLAYER_PROFILE',
               profile,
               league: leagueCfg,
-              rank: calculateBracketRank(profile.coin, leagueCfg),
+              rank: calculateBracketRank(profile.leagueScore, leagueCfg, true),
               leagues: LEAGUES,
             });
           })
@@ -2510,8 +2584,9 @@ async function handleFindMatch(ws, request) {
       coin: profile.coin,
       winStreak: profile.winStreak,
       leagueTier: profile.leagueTier,
+      leagueScore: profile.leagueScore,
     });
-    console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
+    console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Puan: ${profile.leagueScore}, Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
 
     tryMatch();
   } catch (err) {

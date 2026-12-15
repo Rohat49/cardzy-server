@@ -1590,9 +1590,28 @@ function broadcastRoomState(room, eventMeta = null) {
 }
 
 async function handleSendEmoji(ws, data) {
-  const room = rooms.get(ws.roomId);
-  const player = room?.players[ws.id];
-  if (!ws.uid || !room || room.isFinished || !player || player.uid !== ws.uid) {
+  if (!ws.uid) {
+    try {
+      ws.uid = await verifyClientAuth(data);
+    } catch (_) {
+      safeSend(ws, {
+        type: 'EMOJI_SEND_FAILED',
+        code: 'AUTH_REQUIRED',
+      });
+      return;
+    }
+  }
+
+  let room = rooms.get(ws.roomId);
+  if (!room) {
+    room = [...rooms.values()].find(
+      (r) => !r.isFinished && r.players && r.players[ws.id],
+    );
+    if (room) ws.roomId = room.roomId;
+  }
+
+  const player = room?.players?.[ws.id];
+  if (!room || room.isFinished || !player) {
     safeSend(ws, {
       type: 'EMOJI_SEND_FAILED',
       code: 'MATCH_NOT_AVAILABLE',
@@ -1620,12 +1639,9 @@ async function handleSendEmoji(ws, data) {
       memProfile.coin = remainingCoins;
       memoryUserStore.set(ws.uid, memProfile);
     } else {
-      let playerDocId = player.docId;
-      if (!playerDocId) {
-        const loaded = await loadPlayerProfile(ws.uid);
-        playerDocId = loaded.docId;
-        player.docId = playerDocId;
-      }
+      const loaded = await loadPlayerProfile(ws.uid);
+      const playerDocId = loaded.docId;
+      player.docId = playerDocId;
 
       remainingCoins = await db.runTransaction(async (tx) => {
         const indexRef = db.collection('_player_index').doc(ws.uid);
@@ -1638,12 +1654,12 @@ async function handleSendEmoji(ws, data) {
         const playerRef = db.collection('users').doc(resolvedDocId);
         const playerSnap = await tx.get(playerRef);
         const profile = playerSnap.data();
-        if (!playerSnap.exists || profile?.uid !== ws.uid) {
+        if (!playerSnap.exists || (profile?.uid && profile.uid !== ws.uid)) {
           throw new Error('PLAYER_PROFILE_NOT_FOUND');
         }
 
-        const nextCoins = economy.coinsAfterEmoji(profile.coin);
-        tx.update(playerRef, { coin: nextCoins });
+        const nextCoins = economy.coinsAfterEmoji(profile.coin ?? 0);
+        tx.set(playerRef, { uid: ws.uid, coin: nextCoins }, { merge: true });
         return nextCoins;
       });
     }
@@ -1655,6 +1671,7 @@ async function handleSendEmoji(ws, data) {
       emoji: data.emoji,
     });
   } catch (error) {
+    console.error('[EMOJI_SEND_FAILED]', error);
     const knownCodes = new Set([
       'INSUFFICIENT_COINS',
       'PLAYER_PROFILE_NOT_FOUND',
@@ -1668,6 +1685,7 @@ async function handleSendEmoji(ws, data) {
     player.emojiSendInFlight = false;
   }
 }
+
 
 async function finishMatch(room, winnerId, reason) {
   if (!room || room.isFinished) return;

@@ -9,9 +9,7 @@ const { getAuth } = require('firebase-admin/auth');
 const { randomUUID, createHash, createSign } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
-const { getNextFriendsLevels } = require('./friends_match_flow');
 
-// bot_manager.js yoksa (dosya yüklenmemişse) sunucu çökmesin, botsuz çalışsın.
 let createBotSystem;
 try {
   ({ createBotSystem } = require('./bot_manager'));
@@ -30,13 +28,14 @@ try {
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
 const MAX_NAME_LENGTH = 16;
-const MATCH_DURATION_MS = 3 * 60 * 1000; // 3 dakika (180 saniye)
-const TURN_DURATION_MS = 15 * 1000; // Her hamle turu 15 saniye
-const INTRO_DELAY_MS = 7200; // 5 sn geri sayım + deste düşüşü + kart dağıtımı
+const MATCH_DURATION_MS = 3 * 60 * 1000;
+const TURN_DURATION_MS = 15 * 1000;
+const INTRO_DELAY_MS = 7200;
 const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
 const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
 const FRIENDS_DAILY_MATCH_LIMIT = 10;
+const FRIENDS_EXTRA_UNLOCK_DIAMONDS = 5;
 const PROFILE_FRAME_IDS = new Set([
   'winter',
   'candy',
@@ -64,7 +63,7 @@ const STORE_CATALOG = Object.freeze({
 
 // --- KLASİK MOD EKONOMİ SABİTLERİ ---
 const MINIMUM_MATCH_BALANCE = economy.MINIMUM_MATCH_BALANCE;
-const LEAGUE_BRACKET_SIZE = 50; // 50 kişilik haftalık lig havuzu
+const LEAGUE_BRACKET_SIZE = 50;
 const AD_POLICY_CONFIG = Object.freeze({
   ...intelligence.DEFAULT_AD_CONFIG,
   minimumInterstitialIntervalSeconds: Number(process.env.AD_INTERSTITIAL_COOLDOWN_SECONDS) || intelligence.DEFAULT_AD_CONFIG.minimumInterstitialIntervalSeconds,
@@ -88,7 +87,7 @@ const CHEST_GOLD_MIN = Number(process.env.CHEST_GOLD_MIN) || 50;
 const CHEST_GOLD_MAX = Number(process.env.CHEST_GOLD_MAX) || 150;
 const CHEST_MIN_INTERVAL_MS = 10 * 1000;
 
-// --- HAFTALIK LİG TABLOSU (PERFORMANS + EKONOMİ HEDEFLERİ + İLK 3 ÖDÜLLERİ) ---
+// --- HAFTALIK LİG TABLOSU ---
 const LEAGUES = [
   { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, targetScore: 500, minScore: 0, medalWebp: '' },
   { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, targetScore: 1500, minScore: 400, medalWebp: '' },
@@ -98,12 +97,11 @@ const LEAGUES = [
 ];
 
 const LEAGUE_RANK_REWARDS = Object.freeze({
-  1: 5, // 1. sıra: 5 Elmas
-  2: 4, // 2. sıra: 4 Elmas
-  3: 3, // 3. sıra: 3 Elmas
+  1: 5,
+  2: 4,
+  3: 3,
 });
 
-// --- BİLEŞİK LİG PUANI FORMÜLÜ (EMEK + SERİ + ELO + ALTIN DENGESİ) ---
 function calculateLeagueScore(data = {}) {
   const coin = Math.max(0, Number(data.coin) || 0);
   const totalMatches = Math.max(0, Number(data.totalMatches) || 0);
@@ -214,7 +212,6 @@ function getLeagueConfig(leagueId) {
   return LEAGUES[getLeagueIndex(leagueId)];
 }
 
-// Türkiye saatine (UTC+3) göre Pazartesi 00:00 başlayan hafta anahtarı
 function getCurrentWeekKey(nowMs = Date.now()) {
   const trMs = nowMs + 3 * 60 * 60 * 1000;
   const d = new Date(trMs);
@@ -358,7 +355,6 @@ async function loadPlayerProfile(uid) {
     updates.leagueScore = profile.leagueScore;
   }
 
-  // Hafta değiştiyse: eski ligdeki sırayı, terfi/düşme durumunu ve ilk 3 elmas ödülünü hesapla
   if (profile.leagueWeekKey !== currentWeek) {
     const previousWeek = profile.leagueWeekKey;
     const oldTier = profile.leagueTier;
@@ -376,7 +372,7 @@ async function loadPlayerProfile(uid) {
       finalRank > 3;
 
     let newTier = oldTier;
-    let status = 'STAYED'; // 'PROMOTED' | 'STAYED' | 'DEMOTED'
+    let status = 'STAYED';
 
     if ((passedByCoins || passedByScore || finalRank <= 3) && currentIdx < LEAGUES.length - 1) {
       newTier = LEAGUES[currentIdx + 1].id;
@@ -405,10 +401,6 @@ async function loadPlayerProfile(uid) {
     updates.leagueTier = newTier;
     updates.leagueWeekKey = currentWeek;
     updates.pendingLeagueResult = pendingResult;
-
-    console.log(
-      `[🏅 HAFTALIK LİG KAPANIŞI] ${profile.username}: ${oldTier} -> ${newTier} (${status}) | Sıra: ${finalRank} | Ödül: ${diamondReward} Elmas`,
-    );
   }
 
   if (Object.keys(updates).length > 0) {
@@ -813,7 +805,7 @@ async function unchangedMatchEconomy(room) {
 }
 
 // ===========================================================================
-// KURPİYER: REKLAMLA ALTIN SİSTEMİ (sunucu tarafı kontrol)
+// KURPİYER: REKLAMLA ALTIN SİSTEMİ
 // ===========================================================================
 
 function turkeyDateKey(nowMs = Date.now()) {
@@ -1042,7 +1034,6 @@ async function handleAdHttp(req, res, path) {
   try {
     uid = await authenticateHttpRequest(req);
   } catch (err) {
-    console.warn(`[AD HTTP] Kimlik doğrulanamadı: ${err.message}`);
     sendJson(res, 401, {
       ok: false,
       code: 'AUTH_REQUIRED',
@@ -1060,13 +1051,11 @@ async function handleAdHttp(req, res, path) {
 
     if (path === '/chest-reward') {
       const chest = await claimChestReward(uid);
-      console.log(`[🎁 SANDIK] ${uid} ${chest.diamonds > 0 ? `+${chest.diamonds} elmas` : `+${chest.gold} altın`} (kalan hak: ${chest.remaining})`);
       sendJson(res, 200, { ok: true, ...chest });
       return;
     }
 
     const result = await claimAdGoldReward(uid);
-    console.log(`[📺 REKLAM ÖDÜLÜ] ${uid} +${result.reward} altın -> ${result.currentCoins} (kalan hak: ${result.remaining})`);
     sendJson(res, 200, { ok: true, ...result });
   } catch (err) {
     const known = AD_ERROR_MESSAGES[err.message];
@@ -1074,7 +1063,6 @@ async function handleAdHttp(req, res, path) {
       sendJson(res, 409, { ok: false, code: err.message, message: known });
       return;
     }
-    console.error(`[AD HTTP] Hata (${path}, ${uid}): ${err.message}`);
     sendJson(res, 500, {
       ok: false,
       code: 'SERVER_ERROR',
@@ -1110,10 +1098,8 @@ async function handleLeagueHttp(req, res, path) {
     }
 
     const claimed = await claimWeeklyLeagueReward(uid);
-    console.log(`[🏆 LİG ÖDÜL TESLİMİ] ${uid} -> +${claimed.diamondsAdded} Elmas`);
     sendJson(res, 200, claimed);
   } catch (err) {
-    console.error(`[LEAGUE HTTP] Hata (${path}, ${uid}): ${err.message}`);
     sendJson(res, 500, {
       ok: false,
       code: 'SERVER_ERROR',
@@ -1123,7 +1109,7 @@ async function handleLeagueHttp(req, res, path) {
 }
 
 // ===========================================================================
-// MAĞAZA: GOOGLE PLAY SATIN ALMA DOĞRULAMA (EK PAKET GEREKTİRMEZ)
+// MAĞAZA: GOOGLE PLAY SATIN ALMA DOĞRULAMA
 // ===========================================================================
 
 let cachedGoogleAccessToken = { token: null, expiresAt: 0 };
@@ -1306,14 +1292,12 @@ async function handleVerifyPurchaseHttp(req, res) {
       return { [field]: nextVal };
     });
 
-    console.log(`[💳 SATIN ALMA] ${uid} -> ${productId} (+${catalogItem.amount} ${catalogItem.type})`);
     sendJson(res, 200, { ok: true, added: catalogItem, balance: updatedBalance });
   } catch (err) {
     if (err.message === 'ALREADY_PROCESSED') {
       sendJson(res, 200, { ok: true, alreadyProcessed: true });
       return;
     }
-    console.error(`[💳 SATIN ALMA HATA] (${uid}): ${err.message}`);
     sendJson(res, 400, {
       ok: false,
       code: 'VERIFY_FAILED',
@@ -1366,13 +1350,13 @@ let matchmakingQueue = [];
 const rooms = new Map();
 const privateRooms = new Map();
 const privateInvites = new Map();
+const friendsSeriesSessions = new Map();
 const memoryFriendRequests = new Map();
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
 });
 
-// --- BOT SİSTEMİ (bot_manager.js) ---
 const botSystem = createBotSystem({
   getDb: () => db,
   WebSocket,
@@ -1433,10 +1417,8 @@ function ensureDeckHasCards(room) {
     const topCard = room.discardPile.pop();
     room.deck = shuffleArray([...room.discardPile]);
     room.discardPile = [topCard];
-    console.log(`[♻️] Oda ${room.roomId}: Iskarta karıştırıldı, yeni deste: ${room.deck.length} kart`);
   } else {
     room.deck = createFullDeck(room.rules);
-    console.log(`[♻️] Oda ${room.roomId}: Yeni deste açıldı`);
   }
 }
 
@@ -1531,8 +1513,6 @@ function handleTurnTimeout(roomId) {
   player.placedThisTurn = false;
   player.consecutiveHits = 0;
   room.turnPlayerId = opponentId;
-
-  console.log(`[⏰ SÜRE DOLDU] ${player.name} 15 sn içinde oynamadı -> Sıra ${opponent.name}'e geçti.`);
 
   scheduleTurnTimer(room, 0);
   broadcastRoomState(room, {
@@ -1683,7 +1663,6 @@ async function handleSendEmoji(ws, data) {
     const code = knownCodes.has(error.message)
       ? error.message
       : 'EMOJI_SEND_FAILED';
-    console.warn(`[EMOJI] Gönderilemedi (${code}): ${error.message}`);
     safeSend(ws, { type: 'EMOJI_SEND_FAILED', code });
   } finally {
     player.emojiSendInFlight = false;
@@ -1710,6 +1689,7 @@ async function finishMatch(room, winnerId, reason) {
   let economyByUid = {};
   let friendsProgressByUid = {};
   let effectiveWinnerId = winnerId;
+  let seriesSession = null;
 
   if (room.matchSource === 'friends') {
     economyByUid = await unchangedMatchEconomy(room);
@@ -1721,11 +1701,40 @@ async function finishMatch(room, winnerId, reason) {
         friendsProgressByUid = {};
       }
     }
+
+    // Arkadaş seri oturumunu güncelle (kimin kazandığı, toplam maç, host bilgisi)
+    const seriesId = room.privateRoomId || room.roomId;
+    const pList = Object.entries(room.players).map(([pid, p]) => ({ pid, ...p }));
+    const ownerPlayer = pList.find((p) => p.uid === room.ownerUid) || pList[0];
+    const guestPlayer = pList.find((p) => p.uid !== ownerPlayer.uid) || pList[1];
+
+    seriesSession = friendsSeriesSessions.get(seriesId) || {
+      seriesId,
+      ownerUid: ownerPlayer.uid,
+      guestUid: guestPlayer.uid,
+      ownerWins: 0,
+      guestWins: 0,
+      draws: 0,
+      totalPlayed: 0,
+      duration: room.duration || 3,
+      rules: room.rules || { plusOneEnabled: true, plusTwoEnabled: true },
+    };
+
+    if (!isForfeitOrLeave) {
+      seriesSession.totalPlayed += 1;
+      if (effectiveWinnerId === ownerPlayer.pid) {
+        seriesSession.ownerWins += 1;
+      } else if (effectiveWinnerId === guestPlayer.pid) {
+        seriesSession.guestWins += 1;
+      } else {
+        seriesSession.draws += 1;
+      }
+      friendsSeriesSessions.set(seriesId, seriesSession);
+    }
   } else {
     try {
       economyByUid = await settleMatch(room, effectiveWinnerId, reason);
     } catch (err) {
-      console.error(`[!] Idempotent maç kaydı hatası (${room.roomId}):`, err.message);
       try {
         const saved = db
           ? await db.collection('matchResults').doc(room.roomId).get()
@@ -1736,8 +1745,7 @@ async function finishMatch(room, winnerId, reason) {
           effectiveWinnerId = null;
           economyByUid = await unchangedMatchEconomy(room);
         }
-      } catch (recoveryError) {
-        console.error(`[!] Maç sonucu okunamadı (${room.roomId}):`, recoveryError.message);
+      } catch (_) {
         effectiveWinnerId = null;
         economyByUid = await unchangedMatchEconomy(room);
       }
@@ -1758,10 +1766,12 @@ async function finishMatch(room, winnerId, reason) {
     }
 
     const economySummary = economyByUid[me.uid] || null;
+    const isOwner = seriesSession ? seriesSession.ownerUid === me.uid : false;
 
     safeSend(me.ws, {
       type: 'GAME_OVER',
       roomId: room.roomId,
+      seriesId: seriesSession?.seriesId || room.privateRoomId || room.roomId,
       matchSource: room.matchSource || 'matchmaking',
       gameMode: room.gameMode || 'classic',
       result,
@@ -1772,6 +1782,16 @@ async function finishMatch(room, winnerId, reason) {
       opponentSlots: opp.slots,
       economy: economySummary,
       friendsProgress: friendsProgressByUid[me.uid] || null,
+      friendsSeries: seriesSession
+        ? {
+            seriesId: seriesSession.seriesId,
+            isOwner,
+            totalPlayed: seriesSession.totalPlayed,
+            yourWins: isOwner ? seriesSession.ownerWins : seriesSession.guestWins,
+            opponentWins: isOwner ? seriesSession.guestWins : seriesSession.ownerWins,
+            draws: seriesSession.draws,
+          }
+        : null,
       leagues: LEAGUES,
     });
 
@@ -1782,61 +1802,157 @@ async function finishMatch(room, winnerId, reason) {
 
   rooms.delete(room.roomId);
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
+}
 
-  if (room.matchSource === 'friends' && !isForfeitOrLeave) {
-    startNextFriendsLevel(room, friendsProgressByUid);
+// Host oyuncu GameOverScreen'deki yeşil START butonuna bastığında tetiklenir
+async function handleFriendsRematchStart(ws, request) {
+  if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
+  const seriesId = String(request?.seriesId || '').trim();
+  const session = friendsSeriesSessions.get(seriesId);
+  if (!session) {
+    return privateRoomError(ws, 'SERIES_NOT_FOUND', 'Arkadaş oyun oturumu sona ermiş.');
+  }
+  if (session.ownerUid !== ws.uid) {
+    return privateRoomError(ws, 'NOT_ROOM_OWNER', 'Sadece odayı kuran oyuncu başlatabilir.');
+  }
+
+  const ownerWs = [...wss.clients].find(
+    (c) => c.readyState === WebSocket.OPEN && c.uid === session.ownerUid,
+  );
+  const guestWs = [...wss.clients].find(
+    (c) => c.readyState === WebSocket.OPEN && c.uid === session.guestUid,
+  );
+
+  if (!ownerWs || !guestWs) {
+    return privateRoomError(ws, 'OPPONENT_OFFLINE', 'Arkadaşın şu an çevrimdışı.');
+  }
+  if (ownerWs.roomId || guestWs.roomId) {
+    return privateRoomError(ws, 'ALREADY_IN_MATCH', 'Oyunculardan biri zaten bir maçta.');
+  }
+
+  try {
+    const ownerProgress = await checkFriendsDailyLimit(session.ownerUid);
+    const guestProgress = await checkFriendsDailyLimit(session.guestUid);
+
+    const ownerProfile = await loadPlayerProfile(session.ownerUid);
+    const guestProfile = await loadPlayerProfile(session.guestUid);
+
+    const p1 = {
+      ws: ownerWs,
+      playerName: cleanName(ownerProfile.username),
+      uid: session.ownerUid,
+      profile: ownerProfile,
+    };
+    const p2 = {
+      ws: guestWs,
+      playerName: cleanName(guestProfile.username),
+      uid: session.guestUid,
+      profile: guestProfile,
+    };
+
+    const match = createMatchRoom(p1, p2, {
+      roomId: seriesId,
+      ownerUid: session.ownerUid,
+      duration: session.duration,
+      rules: session.rules,
+      friendsLevelByUid: {
+        [session.ownerUid]: ownerProgress.level,
+        [session.guestUid]: guestProgress.level,
+      },
+      isFriendsContinuation: true,
+    });
+
+    safeSend(ownerWs, {
+      ...buildMatchFoundPayload(ownerWs, guestWs, match),
+      type: 'private_room:started',
+      privateRoomCode: seriesId,
+      seriesId,
+      isOwner: true,
+    });
+    safeSend(guestWs, {
+      ...buildMatchFoundPayload(guestWs, ownerWs, match),
+      type: 'private_room:started',
+      privateRoomCode: seriesId,
+      seriesId,
+      isOwner: false,
+      opponentName: p1.playerName,
+    });
+  } catch (err) {
+    privateRoomError(
+      ws,
+      err.message === 'FRIENDS_DAILY_LIMIT' ? 'FRIENDS_DAILY_LIMIT' : 'REMATCH_FAILED',
+      err.message === 'FRIENDS_DAILY_LIMIT'
+        ? 'Günlük 10 arkadaş maç hakkı doldu! 5 Elmas ile devam edebilirsin.'
+        : 'Yeni maç başlatılamadı.',
+    );
   }
 }
 
-function startNextFriendsLevel(room, progressByUid) {
-  const players = Object.values(room.players);
-  const levelsByUid = getNextFriendsLevels(
-    progressByUid,
-    players.map((player) => ({ uid: player.uid })),
-  );
-  if (
-    !levelsByUid ||
-    players.some((player) => player.ws?.readyState !== WebSocket.OPEN)
-  ) {
-    return;
+// 5 Elmas ödeyerek günlük 10 arkadaş maç hakkını sıfırlayıp devam etme
+async function handleFriendsUnlockExtra(ws, request) {
+  if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
+  const seriesId = String(request?.seriesId || '').trim();
+  const session = friendsSeriesSessions.get(seriesId);
+  if (!session || session.ownerUid !== ws.uid) {
+    return privateRoomError(ws, 'NOT_ROOM_OWNER', 'Sadece oda sahibi 5 Elmas ile kilidi açabilir.');
   }
 
-  const [first, second] = players;
-  const toMatchPlayer = (player) => ({
-    ws: player.ws,
-    playerName: player.name,
-    profile: {
-      uid: player.uid,
-      docId: player.docId,
-      username: player.name,
-      avatar: player.avatar,
-      profileFrame: player.profileFrame,
-      coin: player.startingCoins,
-      winStreak: player.careerWinStreak,
-      leagueTier: player.leagueTier,
-      playerSkillRating: player.playerSkillRating,
-    },
-  });
-  const nextRoom = createMatchRoom(
-    toMatchPlayer(first),
-    toMatchPlayer(second),
-    {
-      duration: room.duration,
-      rules: room.rules,
-      friendsLevelByUid: levelsByUid,
-      isFriendsContinuation: true,
-    },
-  );
+  try {
+    const ownerProfile = await loadPlayerProfile(session.ownerUid);
+    const guestProfile = await loadPlayerProfile(session.guestUid);
 
-  for (const player of [first, second]) {
-    const opponent = player === first ? second : first;
-    safeSend(player.ws, {
-      ...buildMatchFoundPayload(player.ws, opponent.ws, nextRoom),
-      type: 'private_room:started',
-      isFriendsContinuation: true,
-      friendsLevel: levelsByUid[player.uid],
-      friendsProgress: progressByUid[player.uid],
+    if (db) {
+      const ownerRef = db.collection('users').doc(ownerProfile.docId);
+      const guestRef = db.collection('users').doc(guestProfile.docId);
+
+      await db.runTransaction(async (tx) => {
+        const ownerSnap = await tx.get(ownerRef);
+        const ownerData = ownerSnap.data() || {};
+        const currentDiamonds = Math.max(0, Number(ownerData.diamond) || 0);
+        if (currentDiamonds < FRIENDS_EXTRA_UNLOCK_DIAMONDS) {
+          throw new Error('INSUFFICIENT_DIAMONDS');
+        }
+
+        tx.set(
+          ownerRef,
+          {
+            diamond: currentDiamonds - FRIENDS_EXTRA_UNLOCK_DIAMONDS,
+            friendsMatchesToday: 0,
+            friendsLevel: 1,
+          },
+          { merge: true },
+        );
+        tx.set(
+          guestRef,
+          {
+            friendsMatchesToday: 0,
+            friendsLevel: 1,
+          },
+          { merge: true },
+        );
+      });
+    } else {
+      if ((ownerProfile.diamond || 0) < FRIENDS_EXTRA_UNLOCK_DIAMONDS) {
+        throw new Error('INSUFFICIENT_DIAMONDS');
+      }
+      ownerProfile.diamond -= FRIENDS_EXTRA_UNLOCK_DIAMONDS;
+      ownerProfile.friendsMatchesToday = 0;
+      guestProfile.friendsMatchesToday = 0;
+    }
+
+    safeSend(ws, {
+      type: 'friends_series:unlocked',
+      seriesId,
+      cost: FRIENDS_EXTRA_UNLOCK_DIAMONDS,
     });
+  } catch (err) {
+    privateRoomError(
+      ws,
+      err.message === 'INSUFFICIENT_DIAMONDS' ? 'INSUFFICIENT_DIAMONDS' : 'UNLOCK_FAILED',
+      err.message === 'INSUFFICIENT_DIAMONDS'
+        ? 'Yetersiz Elmas! Devam etmek için 5 Elmas gerekiyor.'
+        : 'Ek hak açılamadı.',
+    );
   }
 }
 
@@ -1844,8 +1960,6 @@ wss.on('connection', (ws) => {
   ws.id = randomUUID();
   ws.roomId = null;
   ws.isAlive = true;
-
-  console.log(`[+] Cardzy Yeni Bağlantı: ${ws.id}`);
 
   ws.on('pong', () => {
     ws.isAlive = true;
@@ -1876,6 +1990,14 @@ wss.on('connection', (ws) => {
 
       case 'private_room:start':
         handlePrivateRoomStart(ws, data);
+        break;
+
+      case 'private_room:rematch_start':
+        handleFriendsRematchStart(ws, data);
+        break;
+
+      case 'private_room:unlock_extra':
+        handleFriendsUnlockExtra(ws, data);
         break;
 
       case 'private_room:invite':
@@ -1963,7 +2085,6 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    console.log(`[-] Bağlantı koptu: ${ws.playerName || ws.id}`);
     removeFromQueue(ws);
     handlePrivateRoomLeave(ws);
     handleDisconnectInRoom(ws, 'OPPONENT_LEFT');
@@ -1994,7 +2115,6 @@ async function verifyClientAuth(request) {
 
   if (typeof request?.idToken === 'string' && request.idToken.trim()) {
     if (!authReady || !firebaseAuth) {
-      console.warn('[AUTH UYARI] Firebase Auth hazır değil, UID fallback kullanılıyor.');
       if (fallbackUid) return fallbackUid;
       throw new Error('AUTH_UNAVAILABLE');
     }
@@ -2005,9 +2125,7 @@ async function verifyClientAuth(request) {
       }
       return decoded.uid;
     } catch (verifyErr) {
-      console.error(`[AUTH HATA] verifyIdToken reddedildi: ${verifyErr.code || ''} - ${verifyErr.message}`);
       if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
-        console.warn(`[AUTH FALLBACK] Geçerli UID ile devam ediliyor: ${fallbackUid}`);
         return fallbackUid;
       }
       throw verifyErr;
@@ -2026,11 +2144,8 @@ async function handleSocketAuthentication(ws, request) {
     const uid = await verifyClientAuth(request);
     ws.uid = uid;
     safeSend(ws, { type: 'AUTHENTICATED', uid });
-    notifyPendingFriendRequests(ws).catch((err) => {
-      console.warn(`[FRIEND REQUEST] Bekleyen istekler gönderilemedi (${uid}): ${err.message}`);
-    });
+    notifyPendingFriendRequests(ws).catch(() => {});
   } catch (err) {
-    console.error(`[AUTH REDDEDİLDİ] Soket ${ws.id}: ${err.message}`);
     safeSend(ws, {
       type: 'ERROR',
       code: 'AUTH_REQUIRED',
@@ -2247,9 +2362,7 @@ async function handleFriendRequestSend(ws, request) {
       return;
     }
 
-    const requests = db
-      ? db.collection('friendRequests')
-      : null;
+    const requests = db ? db.collection('friendRequests') : null;
     const pending = db
       ? await Promise.all([
           requests.where('fromUid', '==', ws.uid).get(),
@@ -2324,7 +2437,6 @@ async function handleFriendRequestSend(ws, request) {
     });
     safeSend(ws, { type: 'friend_request:sent', status: 'sent', username: target.profile.username });
   } catch (error) {
-    console.error(`[FRIEND REQUEST] İstek gönderilemedi (${ws.uid}): ${error.message}`);
     privateRoomError(ws, 'FRIEND_REQUEST_FAILED', 'Arkadaşlık isteği gönderilemedi.');
   }
 }
@@ -2396,7 +2508,6 @@ async function handleFriendRequestAccept(ws, request) {
       username: receiver.username,
     });
   } catch (error) {
-    console.warn(`[FRIEND REQUEST] Kabul edilemedi (${requestId}): ${error.message}`);
     privateRoomError(ws, 'FRIEND_REQUEST_ACCEPT_FAILED', 'Arkadaşlık isteği kabul edilemedi.');
   }
 }
@@ -2470,11 +2581,6 @@ async function handlePrivateRoomCreate(ws, request) {
         : 'Oyuncu profili yüklenemedi.',
     );
     return;
-  }
-  if ([...privateRooms.values()].some((room) =>
-    room.ownerUid === ws.uid || room.guestUid === ws.uid,
-  )) {
-    return privateRoomError(ws, 'ALREADY_IN_PRIVATE_ROOM', 'Zaten bir özel odadasın.');
   }
   const duration = Number(request?.duration) === 5 ? 5 : 3;
   const rules = {
@@ -2559,12 +2665,6 @@ async function handlePrivateRoomJoin(ws, request) {
   }
   if (room.status !== 'waiting' || room.guestUid) {
     return privateRoomError(ws, 'ROOM_FULL', 'Oda dolu.');
-  }
-  if ([...privateRooms.values()].some((active) =>
-    active.roomId !== roomId &&
-    (active.ownerUid === ws.uid || active.guestUid === ws.uid),
-  )) {
-    return privateRoomError(ws, 'ALREADY_MATCHING', 'Zaten aktif bir maçın var.');
   }
   room.guestUid = ws.uid;
   room.guestWs = ws;
@@ -2750,7 +2850,6 @@ async function handleFindMatch(ws, request) {
         currentCoins: profile.coin,
         message: 'Klasik mod için en az 100 Altın gerekiyor.',
       });
-      console.log(`[💰 YETERSİZ ALTIN] ${playerName} (${profile.coin} < ${MINIMUM_MATCH_BALANCE})`);
       return;
     }
 
@@ -2775,11 +2874,9 @@ async function handleFindMatch(ws, request) {
       leagueTier: profile.leagueTier,
       leagueScore: profile.leagueScore,
     });
-    console.log(`[?] Cardzy Eşleşme Kuyruğu: ${playerName} (Puan: ${profile.leagueScore}, Altın: ${profile.coin}, Seri: ${profile.winStreak}, Lig: ${profile.leagueTier}) | Bekleyen: ${matchmakingQueue.length}`);
 
     tryMatch();
   } catch (err) {
-    console.error(`[!] Eşleşme profil yükleme hatası (${ws.uid}):`, err.message);
     safeSend(ws, { type: 'ERROR', code: 'PROFILE_LOAD_FAILED', message: 'PROFILE_LOAD_FAILED' });
   }
 }
@@ -2820,6 +2917,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
     matchSource: privateConfig ? 'friends' : 'matchmaking',
     gameMode: privateConfig ? 'private_room' : 'classic',
     privateRoomId: privateConfig?.roomId || null,
+    ownerUid: privateConfig?.ownerUid || p1.profile.uid || null,
     duration: durationMinutes,
     rules: privateConfig?.rules || null,
     friendsLevelByUid: privateConfig?.friendsLevelByUid || null,
@@ -2890,8 +2988,6 @@ function createMatchRoom(p1, p2, privateConfig = null) {
   p2.ws.privateRoomId = null;
   rooms.set(roomId, roomState);
 
-  console.log(`[⚔️] Cardzy Eşleşme Bulundu! Oda: ${roomId} (${p1.playerName} vs ${p2.playerName})`);
-
   sendMatchFound(p1.ws, p2.ws, roomState);
   sendMatchFound(p2.ws, p1.ws, roomState);
   return roomState;
@@ -2941,6 +3037,7 @@ function startPrivateRoom(room) {
     room.status = 'started';
     const match = createMatchRoom(p1, p2, {
       roomId: room.roomId,
+      ownerUid: room.ownerUid,
       duration: room.duration,
       rules: room.rules,
       friendsLevelByUid: {
@@ -2953,11 +3050,15 @@ function startPrivateRoom(room) {
       ...buildMatchFoundPayload(room.ownerWs, room.guestWs, match),
       type: 'private_room:started',
       privateRoomCode: room.roomId,
+      seriesId: room.roomId,
+      isOwner: true,
     };
     const guestRoomPayload = {
       ...buildMatchFoundPayload(room.guestWs, room.ownerWs, match),
       type: 'private_room:started',
       privateRoomCode: room.roomId,
+      seriesId: room.roomId,
+      isOwner: false,
       opponentName: room.ownerName,
     };
     safeSend(room.ownerWs, ownerRoomPayload);
@@ -2976,6 +3077,8 @@ function buildMatchFoundPayload(targetWs, opponentWs, roomState) {
     matchSource: roomState.matchSource,
     gameMode: roomState.gameMode,
     privateRoomId: roomState.privateRoomId,
+    seriesId: roomState.privateRoomId || roomState.roomId,
+    isOwner: roomState.ownerUid === me.uid,
     duration: roomState.duration,
     rules: roomState.rules,
     yourId: targetWs.id,
@@ -3064,7 +3167,6 @@ function handleGameAction(ws, data) {
       const drawnCard = drawRandomCard(room);
       player.heldCard = drawnCard;
       player.placedThisTurn = false;
-      console.log(`[DRAW] ${player.name} çekti: ${drawnCard.type} ${drawnCard.color} ${drawnCard.value} | Kalan: ${room.deck.length}`);
 
       broadcastRoomState(room, {
         kind: 'CARD_DRAWN',
@@ -3104,8 +3206,6 @@ function handleGameAction(ws, data) {
 
       room.turnPlayerId = opponentId;
       scheduleTurnTimer(room, 0);
-
-      console.log(`[KEEP] ${player.name} ${held.type} kartını elde tuttu (Toplam: ${player.savedSpecialCards.length}) -> Sıra ${opponent.name}'e geçti.`);
 
       broadcastRoomState(room, {
         kind: 'SPECIAL_KEPT',
@@ -3170,7 +3270,6 @@ function handleGameAction(ws, data) {
       shuffleArray(room.deck);
 
       player.pendingFlipCount = actualFlips;
-      console.log(`[SPECIAL] ${player.name} ${card.type} (${card.color}) oynadı! Kapatılacak kart: ${actualFlips}`);
 
       broadcastRoomState(room, {
         kind: 'SPECIAL_ACTIVATED',
@@ -3223,8 +3322,6 @@ function handleGameAction(ws, data) {
       if (remainingOppOpen === 0) {
         player.pendingFlipCount = 0;
       }
-
-      console.log(`[FLIP] ${player.name}, ${opponent.name}'in ${targetSlotIndex}. kartını kapattı. Kalan seçim: ${player.pendingFlipCount}`);
 
       if (player.pendingFlipCount === 0 && player.specialFromHeld) {
         player.specialFromHeld = false;

@@ -1702,7 +1702,6 @@ async function finishMatch(room, winnerId, reason) {
       }
     }
 
-    // Arkadaş seri oturumunu güncelle (kimin kazandığı, toplam maç, host bilgisi)
     const seriesId = room.privateRoomId || room.roomId;
     const pList = Object.entries(room.players).map(([pid, p]) => ({ pid, ...p }));
     const ownerPlayer = pList.find((p) => p.uid === room.ownerUid) || pList[0];
@@ -1804,7 +1803,6 @@ async function finishMatch(room, winnerId, reason) {
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
 }
 
-// Host oyuncu GameOverScreen'deki yeşil START butonuna bastığında tetiklenir
 async function handleFriendsRematchStart(ws, request) {
   if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
   const seriesId = String(request?.seriesId || '').trim();
@@ -1888,7 +1886,6 @@ async function handleFriendsRematchStart(ws, request) {
   }
 }
 
-// 5 Elmas ödeyerek günlük 10 arkadaş maç hakkını sıfırlayıp devam etme
 async function handleFriendsUnlockExtra(ws, request) {
   if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
   const seriesId = String(request?.seriesId || '').trim();
@@ -2043,6 +2040,9 @@ wss.on('connection', (ws) => {
         break;
 
       case 'LEAVE_ROOM':
+        if (data.roomId && ws.roomId && String(data.roomId) !== String(ws.roomId)) {
+          break;
+        }
         handleDisconnectInRoom(ws, 'OPPONENT_LEFT');
         break;
 
@@ -2346,6 +2346,7 @@ async function notifyPendingFriendRequests(ws) {
       fromUid: request.fromUid,
       fromUsername: request.fromUsername,
       fromAvatar: request.fromAvatar || null,
+      fromProfileFrame: request.fromProfileFrame || 'default',
     });
   }
 }
@@ -2396,6 +2397,7 @@ async function handleFriendRequestSend(ws, request) {
           fromUid: ws.uid,
           fromUsername: sender.username,
           fromAvatar: sender.avatar || null,
+          fromProfileFrame: sender.profileFrame || 'default',
         });
       } else {
         notifyUid(ws.uid, {
@@ -2404,6 +2406,7 @@ async function handleFriendRequestSend(ws, request) {
           fromUid: target.uid,
           fromUsername: target.profile.username,
           fromAvatar: target.profile.avatar || null,
+          fromProfileFrame: target.profile.profileFrame || 'default',
         });
       }
       safeSend(ws, { type: 'friend_request:sent', status: 'already_pending' });
@@ -2415,6 +2418,7 @@ async function handleFriendRequestSend(ws, request) {
       fromUid: ws.uid,
       fromUsername: sender.username,
       fromAvatar: sender.avatar || null,
+      fromProfileFrame: sender.profileFrame || 'default',
       toUid: target.uid,
       toUsername: target.profile.username,
       status: 'pending',
@@ -2434,6 +2438,7 @@ async function handleFriendRequestSend(ws, request) {
       fromUid: ws.uid,
       fromUsername: sender.username,
       fromAvatar: sender.avatar || null,
+      fromProfileFrame: sender.profileFrame || 'default',
     });
     safeSend(ws, { type: 'friend_request:sent', status: 'sent', username: target.profile.username });
   } catch (error) {
@@ -2724,9 +2729,8 @@ async function handlePrivateRoomInvite(ws, request) {
   if (!room || room.ownerUid !== ws.uid) return privateRoomError(ws, 'ROOM_NOT_FOUND', 'Oda bulunamadı.');
   if (room.status !== 'waiting' || room.guestUid) return privateRoomError(ws, 'ROOM_NOT_AVAILABLE', 'Oda artık davet almıyor.');
 
-  let resolved;
   try {
-    resolved = await resolveUsername(request?.username);
+    const resolved = await resolveUsername(request?.username);
     if (!resolved) return privateRoomError(ws, 'USER_NOT_FOUND', 'Kullanıcı bulunamadı.');
     if (resolved.uid === ws.uid) return privateRoomError(ws, 'INVALID_TARGET', 'Kendini davet edemezsin.');
     const ownerProfile = await loadPlayerProfile(ws.uid);
@@ -2735,6 +2739,32 @@ async function handlePrivateRoomInvite(ws, request) {
     }
     if (uidIsAlreadyPlaying(resolved.uid)) return privateRoomError(ws, 'TARGET_IN_MATCH', 'Oyuncu zaten bir maçta.');
     await checkFriendsDailyLimit(resolved.uid);
+
+    const inviteId = randomUUID();
+    privateInvites.set(inviteId, {
+      inviteId,
+      roomId,
+      senderUid: ws.uid,
+      senderName: room.ownerName,
+      targetUid: resolved.uid,
+      expiresAt: Date.now() + 60 * 1000,
+    });
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN && client.uid === resolved.uid) {
+        safeSend(client, {
+          type: 'private_room:invite_received',
+          inviteId,
+          roomId,
+          inviterName: room.ownerName,
+          inviterAvatar: ownerProfile.avatar || null,
+          inviterFrame: ownerProfile.profileFrame || 'default',
+          duration: room.duration,
+          rules: room.rules,
+          expiresAt: Date.now() + 60 * 1000,
+        });
+      }
+    }
+    safeSend(ws, { type: 'private_room:invite_sent', inviteId, roomId, username: resolved.profile.username });
   } catch (error) {
     return privateRoomError(
       ws,
@@ -2744,30 +2774,6 @@ async function handlePrivateRoomInvite(ws, request) {
         : 'Arkadaş oyuncu doğrulanamadı.',
     );
   }
-
-  const inviteId = randomUUID();
-  privateInvites.set(inviteId, {
-    inviteId,
-    roomId,
-    senderUid: ws.uid,
-    senderName: room.ownerName,
-    targetUid: resolved.uid,
-    expiresAt: Date.now() + 60 * 1000,
-  });
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN && client.uid === resolved.uid) {
-      safeSend(client, {
-        type: 'private_room:invite_received',
-        inviteId,
-        roomId,
-        inviterName: room.ownerName,
-        duration: room.duration,
-        rules: room.rules,
-        expiresAt: Date.now() + 60 * 1000,
-      });
-    }
-  }
-  safeSend(ws, { type: 'private_room:invite_sent', inviteId, roomId, username: resolved.profile.username });
 }
 
 function handlePrivateRoomAcceptInvite(ws, request) {

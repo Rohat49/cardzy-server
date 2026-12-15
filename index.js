@@ -88,14 +88,20 @@ const CHEST_GOLD_MIN = Number(process.env.CHEST_GOLD_MIN) || 50;
 const CHEST_GOLD_MAX = Number(process.env.CHEST_GOLD_MAX) || 150;
 const CHEST_MIN_INTERVAL_MS = 10 * 1000;
 
-// --- HAFTALIK LİG TABLOSU (PERFORMANS + EKONOMİ HEDEFLERİ) ---
+// --- HAFTALIK LİG TABLOSU (PERFORMANS + EKONOMİ HEDEFLERİ + İLK 3 ÖDÜLLERİ) ---
 const LEAGUES = [
-  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, targetScore: 500, medalWebp: '' },
-  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, targetScore: 1500, medalWebp: '' },
-  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, targetScore: 3500, medalWebp: '' },
-  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, targetScore: 7000, medalWebp: '' },
-  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, targetScore: 15000, medalWebp: '' },
+  { id: 'BRONZE', name: 'Bronz Lig', targetCoins: 3000, targetScore: 500, minScore: 0, medalWebp: '' },
+  { id: 'SILVER', name: 'Gümüş Lig', targetCoins: 7500, targetScore: 1500, minScore: 400, medalWebp: '' },
+  { id: 'GOLD', name: 'Altın Lig', targetCoins: 15000, targetScore: 3500, minScore: 1200, medalWebp: '' },
+  { id: 'PLATINUM', name: 'Platin Lig', targetCoins: 30000, targetScore: 7000, minScore: 2800, medalWebp: '' },
+  { id: 'DIAMOND', name: 'Elmas Lig', targetCoins: 60000, targetScore: 15000, minScore: 5500, medalWebp: '' },
 ];
+
+const LEAGUE_RANK_REWARDS = Object.freeze({
+  1: 5, // 1. sıra: 5 Elmas
+  2: 4, // 2. sıra: 4 Elmas
+  3: 3, // 3. sıra: 3 Elmas
+});
 
 // --- BİLEŞİK LİG PUANI FORMÜLÜ (EMEK + SERİ + ELO + ALTIN DENGESİ) ---
 function calculateLeagueScore(data = {}) {
@@ -208,8 +214,10 @@ function getLeagueConfig(leagueId) {
   return LEAGUES[getLeagueIndex(leagueId)];
 }
 
+// Türkiye saatine (UTC+3) göre Pazartesi 00:00 başlayan hafta anahtarı
 function getCurrentWeekKey(nowMs = Date.now()) {
-  const d = new Date(nowMs);
+  const trMs = nowMs + 3 * 60 * 60 * 1000;
+  const d = new Date(trMs);
   const dayNum = d.getUTCDay() || 7;
   d.setUTCDate(d.getUTCDate() + 4 - dayNum);
   const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
@@ -224,6 +232,39 @@ function calculateBracketRank(scoreOrCoins, leagueConfig, useScore = true) {
   const ratio = Math.max(0, Math.min(1.25, scoreOrCoins / target));
   const rawRank = Math.round(LEAGUE_BRACKET_SIZE - ratio * (LEAGUE_BRACKET_SIZE - 1));
   return Math.max(1, Math.min(LEAGUE_BRACKET_SIZE, rawRank));
+}
+
+async function computePlayerRankInTier(uid, tier, myScore) {
+  if (!db) return 1;
+  try {
+    const snap = await db.collection('users')
+      .where('leagueTier', '==', tier)
+      .limit(100)
+      .get();
+    const list = [];
+    for (const doc of snap.docs) {
+      const d = doc.data() || {};
+      list.push({
+        uid: d.uid || doc.id,
+        score: typeof d.leagueScore === 'number' ? d.leagueScore : calculateLeagueScore(d),
+        wins: Number(d.totalWins) || 0,
+        coin: Number(d.coin) || 0,
+      });
+    }
+    if (!list.some((item) => item.uid === uid)) {
+      list.push({ uid, score: myScore, wins: 0, coin: 0 });
+    }
+    list.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      return b.coin - a.coin;
+    });
+    const idx = list.findIndex((item) => item.uid === uid);
+    return idx >= 0 ? idx + 1 : list.length;
+  } catch (err) {
+    console.warn(`[LİG SIRA HATA] (${uid}): ${err.message}`);
+    return 10;
+  }
 }
 
 async function loadPlayerProfile(uid) {
@@ -307,6 +348,7 @@ async function loadPlayerProfile(uid) {
     leagueTier: typeof raw.leagueTier === 'string' ? raw.leagueTier : 'BRONZE',
     leagueWeekKey: typeof raw.leagueWeekKey === 'string' ? raw.leagueWeekKey : currentWeek,
     friends: Array.isArray(raw.friends) ? raw.friends : [],
+    pendingLeagueResult: raw.pendingLeagueResult || null,
   };
 
   profile.leagueScore = calculateLeagueScore(profile);
@@ -316,20 +358,57 @@ async function loadPlayerProfile(uid) {
     updates.leagueScore = profile.leagueScore;
   }
 
+  // Hafta değiştiyse: eski ligdeki sırayı, terfi/düşme durumunu ve ilk 3 elmas ödülünü hesapla
   if (profile.leagueWeekKey !== currentWeek) {
-    const currentIdx = getLeagueIndex(profile.leagueTier);
+    const previousWeek = profile.leagueWeekKey;
+    const oldTier = profile.leagueTier;
+    const currentIdx = getLeagueIndex(oldTier);
     const currentCfg = LEAGUES[currentIdx];
+
+    const finalRank = await computePlayerRankInTier(uid, oldTier, profile.leagueScore);
+    const diamondReward = LEAGUE_RANK_REWARDS[finalRank] || 0;
 
     const passedByCoins = profile.coin >= currentCfg.targetCoins;
     const passedByScore = profile.leagueScore >= (currentCfg.targetScore || 500);
+    const droppedByLowScore =
+      currentIdx > 0 &&
+      profile.leagueScore < (currentCfg.minScore || 0) &&
+      finalRank > 3;
 
-    if ((passedByCoins || passedByScore) && currentIdx < LEAGUES.length - 1) {
-      profile.leagueTier = LEAGUES[currentIdx + 1].id;
-      console.log(`[🏅 LİG TERFİ] ${profile.username} haftayı ${profile.leagueScore} puan / ${profile.coin} altınla bitirdi -> ${profile.leagueTier}`);
+    let newTier = oldTier;
+    let status = 'STAYED'; // 'PROMOTED' | 'STAYED' | 'DEMOTED'
+
+    if ((passedByCoins || passedByScore || finalRank <= 3) && currentIdx < LEAGUES.length - 1) {
+      newTier = LEAGUES[currentIdx + 1].id;
+      status = 'PROMOTED';
+    } else if (droppedByLowScore) {
+      newTier = LEAGUES[currentIdx - 1].id;
+      status = 'DEMOTED';
     }
+
+    profile.leagueTier = newTier;
     profile.leagueWeekKey = currentWeek;
-    updates.leagueTier = profile.leagueTier;
+
+    const pendingResult = {
+      weekKey: previousWeek,
+      status,
+      oldTier,
+      newTier,
+      rank: finalRank,
+      leagueScore: profile.leagueScore,
+      diamondReward,
+      claimed: false,
+      createdAt: Date.now(),
+    };
+
+    profile.pendingLeagueResult = pendingResult;
+    updates.leagueTier = newTier;
     updates.leagueWeekKey = currentWeek;
+    updates.pendingLeagueResult = pendingResult;
+
+    console.log(
+      `[🏅 HAFTALIK LİG KAPANIŞI] ${profile.username}: ${oldTier} -> ${newTier} (${status}) | Sıra: ${finalRank} | Ödül: ${diamondReward} Elmas`,
+    );
   }
 
   if (Object.keys(updates).length > 0) {
@@ -338,6 +417,67 @@ async function loadPlayerProfile(uid) {
 
   profile.leagueIndex = getLeagueIndex(profile.leagueTier);
   return profile;
+}
+
+async function claimWeeklyLeagueReward(uid) {
+  const profile = await loadPlayerProfile(uid);
+
+  if (!db) {
+    const pending = profile.pendingLeagueResult;
+    if (!pending || pending.claimed) {
+      return { ok: true, diamondsAdded: 0, alreadyClaimed: true };
+    }
+    const reward = Math.max(0, Number(pending.diamondReward) || 0);
+    profile.diamond = Math.max(0, Number(profile.diamond) || 0) + reward;
+    profile.pendingLeagueResult = null;
+    memoryUserStore.set(uid, profile);
+    return {
+      ok: true,
+      diamondsAdded: reward,
+      currentDiamonds: profile.diamond,
+      result: pending,
+    };
+  }
+
+  const ref = db.collection('users').doc(profile.docId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.data() || {};
+    if (!snap.exists || data.uid !== uid) {
+      throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    }
+
+    const pending = data.pendingLeagueResult;
+    if (!pending || pending.claimed) {
+      return {
+        ok: true,
+        diamondsAdded: 0,
+        currentDiamonds: Math.max(0, Number(data.diamond) || 0),
+        alreadyClaimed: true,
+      };
+    }
+
+    const reward = Math.max(0, Number(pending.diamondReward) || 0);
+    const currentDiamonds = Math.max(0, Number(data.diamond) || 0);
+    const nextDiamonds = currentDiamonds + reward;
+
+    tx.set(
+      ref,
+      {
+        diamond: nextDiamonds,
+        pendingLeagueResult: FieldValue.delete(),
+        lastLeagueRewardClaimedAt: ServerTimestamp(),
+      },
+      { merge: true },
+    );
+
+    return {
+      ok: true,
+      diamondsAdded: reward,
+      currentDiamonds: nextDiamonds,
+      result: pending,
+    };
+  });
 }
 
 async function settleMatch(room, winnerId, reason) {
@@ -943,6 +1083,45 @@ async function handleAdHttp(req, res, path) {
   }
 }
 
+async function handleLeagueHttp(req, res, path) {
+  let uid;
+  try {
+    uid = await authenticateHttpRequest(req);
+  } catch (err) {
+    sendJson(res, 401, {
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Oturum doğrulanamadı.',
+    });
+    return;
+  }
+
+  try {
+    if (path === '/league-status') {
+      const profile = await loadPlayerProfile(uid);
+      sendJson(res, 200, {
+        ok: true,
+        leagueTier: profile.leagueTier,
+        leagueWeekKey: profile.leagueWeekKey,
+        leagueScore: profile.leagueScore,
+        pendingLeagueResult: profile.pendingLeagueResult || null,
+      });
+      return;
+    }
+
+    const claimed = await claimWeeklyLeagueReward(uid);
+    console.log(`[🏆 LİG ÖDÜL TESLİMİ] ${uid} -> +${claimed.diamondsAdded} Elmas`);
+    sendJson(res, 200, claimed);
+  } catch (err) {
+    console.error(`[LEAGUE HTTP] Hata (${path}, ${uid}): ${err.message}`);
+    sendJson(res, 500, {
+      ok: false,
+      code: 'SERVER_ERROR',
+      message: 'Lig bilgisi işlenemedi.',
+    });
+  }
+}
+
 // ===========================================================================
 // MAĞAZA: GOOGLE PLAY SATIN ALMA DOĞRULAMA (EK PAKET GEREKTİRMEZ)
 // ===========================================================================
@@ -1159,6 +1338,16 @@ const server = http.createServer((req, res) => {
 
   if ((path === '/ad-reward' || path === '/chest-reward') && req.method === 'POST') {
     handleAdHttp(req, res, path);
+    return;
+  }
+
+  if (path === '/league-status' && req.method === 'GET') {
+    handleLeagueHttp(req, res, path);
+    return;
+  }
+
+  if (path === '/claim-league-reward' && req.method === 'POST') {
+    handleLeagueHttp(req, res, path);
     return;
   }
 

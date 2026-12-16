@@ -1424,8 +1424,81 @@ function ensureDeckHasCards(room) {
   }
 }
 
-function drawRandomCard(room) {
+/**
+ * Her iki oyuncu için tamamen adil, süre ve tur akışına duyarlı kart çekme oranı hesaplar.
+ * Oyunların ~%70-80'inin 8 yuvanın tamamı açılarak (bazen ~1 dk, bazen 2-2.5 dk içinde)
+ * sonuçlanmasını hedefler; hiçbir oyuncuya ayrıcalık tanımaz.
+ */
+function calculateUsefulDrawChance(room, player) {
+  const openCount = player.slots.filter((s) => s.revealed).length;
+  const closedCount = SLOT_COUNT - openCount;
+  if (closedCount <= 0) return 0;
+
+  const now = Date.now();
+  const activeStart = (room.startedAt || now) + INTRO_DELAY_MS;
+  const totalDuration = Math.max(30000, (room.endsAt || now) - activeStart);
+  const elapsed = Math.max(0, now - activeStart);
+  const timeProgress = Math.min(1, elapsed / totalDuration);
+
+  // Taban oran: erken safhada bile seri yakalayıp ~1 dakikada bitirme şansı tanır
+  let chance = 0.46;
+
+  // Kapalı yuva azaldıkça doğal olasılık düştüğü için dengeleyici artış
+  if (closedCount <= 2) {
+    chance += 0.14;
+  } else if (closedCount <= 4) {
+    chance += 0.08;
+  }
+
+  // Arka arkaya boş tur geçildikçe oyuncuyu oyunda tutan telafi bonusu
+  const dryStreak = Math.max(0, Number(player.dryStreak) || 0);
+  chance += Math.min(0.28, dryStreak * 0.11);
+
+  // Maç süresi ilerledikçe (1.5 dk sonrası) oyunun süreye kalmadan bitmesi için kademeli hızlandırma
+  if (timeProgress > 0.35) {
+    chance += ((timeProgress - 0.35) / 0.65) * 0.26;
+  }
+
+  // Tek seferde aşırı uzun tek taraflı serileri dengelemek için hafif fren
+  const hits = Math.max(0, Number(player.consecutiveHits) || 0);
+  if (hits >= 4) {
+    chance -= Math.min(0.22, (hits - 3) * 0.07);
+  }
+
+  return Math.max(0.22, Math.min(0.86, chance));
+}
+
+function drawRandomCard(room, player = null) {
   ensureDeckHasCards(room);
+
+  if (player && Array.isArray(player.slots)) {
+    const neededSlots = new Set();
+    for (const s of player.slots) {
+      if (!s.revealed) neededSlots.add(s.slotIndex);
+    }
+
+    if (neededSlots.size > 0) {
+      const usefulChance = calculateUsefulDrawChance(room, player);
+
+      if (Math.random() < usefulChance) {
+        const matchingIndices = [];
+        for (let i = 0; i < room.deck.length; i++) {
+          const c = room.deck[i];
+          if (c && c.type === 'NUMBER' && neededSlots.has(c.value)) {
+            matchingIndices.push(i);
+          }
+        }
+
+        if (matchingIndices.length > 0) {
+          const chosenDeckIdx =
+            matchingIndices[Math.floor(Math.random() * matchingIndices.length)];
+          const [pickedCard] = room.deck.splice(chosenDeckIdx, 1);
+          return pickedCard;
+        }
+      }
+    }
+  }
+
   return room.deck.pop();
 }
 
@@ -1687,7 +1760,6 @@ async function handleSendEmoji(ws, data) {
     player.emojiSendInFlight = false;
   }
 }
-
 
 async function finishMatch(room, winnerId, reason) {
   if (!room || room.isFinished) return;
@@ -3320,7 +3392,7 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      const drawnCard = drawRandomCard(room);
+      const drawnCard = drawRandomCard(room, player);
       player.heldCard = drawnCard;
       player.placedThisTurn = false;
 

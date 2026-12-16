@@ -27,7 +27,7 @@ try {
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
-const RECONNECT_GRACE_MS = 3500;
+const RECONNECT_GRACE_MS = 15000;
 const MAX_NAME_LENGTH = 16;
 const MATCH_DURATION_MS = 3 * 60 * 1000;
 const TURN_DURATION_MS = 15 * 1000;
@@ -1773,6 +1773,7 @@ async function finishMatch(room, winnerId, reason) {
 
   for (const pid of playerIds) {
     const me = room.players[pid];
+    if (me.uid) clearPendingDisconnectForUid(me.uid);
     const oppId = playerIds.find((id) => id !== pid);
     const opp = room.players[oppId];
 
@@ -2078,7 +2079,7 @@ wss.on('connection', (ws) => {
       case 'REQUEST_STATE': {
         let room = rooms.get(ws.roomId);
         if (!room && ws.uid) {
-          rebindPlayerSocket(ws, ws.uid);
+          rebindPlayerSocket(ws, ws.uid, false);
           room = rooms.get(ws.roomId);
         }
         if (room) broadcastRoomState(room, { kind: 'SYNC' });
@@ -2173,7 +2174,7 @@ function clearPendingDisconnectForUid(uid) {
   }
 }
 
-function rebindPlayerSocket(newWs, uid) {
+function rebindPlayerSocket(newWs, uid, sendMatchFoundAgain = false) {
   if (!uid) return false;
   clearPendingDisconnectForUid(uid);
 
@@ -2219,7 +2220,9 @@ function rebindPlayerSocket(newWs, uid) {
     newWs.avatar = playerState.avatar || null;
 
     if (oppState) {
-      sendMatchFound(newWs, oppState.ws || { id: oppId, playerName: oppState.name }, room);
+      if (sendMatchFoundAgain) {
+        sendMatchFound(newWs, oppState.ws || { id: oppId, playerName: oppState.name }, room);
+      }
       broadcastRoomState(room, { kind: 'SYNC' });
     }
     return true;
@@ -2232,7 +2235,8 @@ async function handleSocketAuthentication(ws, request) {
   try {
     const uid = await verifyClientAuth(request);
     ws.uid = uid;
-    const reboundToRoom = rebindPlayerSocket(ws, uid);
+    // Oyun ortasında soket yeniden bağlandıysa ekranı sıfırlayan MATCH_FOUND tekrar atılmaz, sadece SYNC atılır
+    const reboundToRoom = rebindPlayerSocket(ws, uid, false);
 
     let economySummary = null;
     try {
@@ -2947,7 +2951,8 @@ async function handleFindMatch(ws, request) {
     }
   }
 
-  if (rebindPlayerSocket(ws, ws.uid)) {
+  // Kullanıcı zaten aktif bir odadaysa (örneğin yeniden bağlandıysa), MATCH_FOUND gönder ki ekran açılsın
+  if (rebindPlayerSocket(ws, ws.uid, true)) {
     return;
   }
 
@@ -2994,7 +2999,7 @@ async function handleFindMatch(ws, request) {
     );
     const uidAlreadyQueued = matchmakingQueue.find((player) => player.uid === ws.uid);
     if (uidAlreadyPlaying) {
-      rebindPlayerSocket(ws, ws.uid);
+      rebindPlayerSocket(ws, ws.uid, true);
       return;
     }
     if (uidAlreadyQueued) {
@@ -3275,8 +3280,8 @@ function handleMatchTimeout(roomId) {
 
 function handleGameAction(ws, data) {
   let room = rooms.get(ws.roomId);
-  if (!room && ws.uid) {
-    rebindPlayerSocket(ws, ws.uid);
+  if (!room && ws.uid && !ws.isBot) {
+    rebindPlayerSocket(ws, ws.uid, false);
     room = rooms.get(ws.roomId);
   }
   if (!room || room.isFinished) return;

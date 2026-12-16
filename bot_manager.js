@@ -33,7 +33,7 @@ const LEAGUE_PROFILES = {
 // Ligine göre botun temel beceri düzeyi (0 = acemi, 1 = usta).
 const LEAGUE_BASE_SKILL = { BRONZE: 0.25, SILVER: 0.4, GOLD: 0.55, PLATINUM: 0.7, DIAMOND: 0.85 };
 
-// !!! Kendi avatar kimliklerini buraya ekle (satın alınabilen avatarların id'leri).
+// Avatar kimlikleri
 const BOT_AVATAR_POOL = ['kedi', 'kaplan', 'foxboy'];
 
 // Çerçeveler: 'default' daha sık çıksın.
@@ -97,7 +97,7 @@ function createBotSystem(ctx) {
             .collection('_username_index')
             .doc(name.toLocaleLowerCase('tr-TR'))
             .get();
-          if (snap.exists) continue; // gerçek bir oyuncu bu adı kullanıyor
+          if (snap.exists) continue;
         } catch (_) {
           /* kontrol edilemezse devam */
         }
@@ -171,7 +171,6 @@ function createBotSystem(ctx) {
     return bots;
   }
 
-  // Firestore'a yazılacak belge (users belgesiyle aynı alan isimleri).
   function toDoc(bot) {
     return {
       uid: bot.uid,
@@ -279,7 +278,6 @@ function createBotSystem(ctx) {
     return bot;
   }
 
-  // Botun o maçtaki oyun ayarları. Beceri = lig tabanı + oyuncunun gidişatına küçük ayar.
   function buildCfg(bot, humanProfile) {
     const losses = Math.max(0, Number(humanProfile?.consecutiveLosses) || 0);
     const wins = Math.max(0, Number(humanProfile?.consecutiveWins) || 0);
@@ -287,10 +285,10 @@ function createBotSystem(ctx) {
     const skill = clamp((Number(bot.botSkill) || 0.4) + adjust, 0.05, 0.95);
     return {
       skill,
-      speed: clamp((Number(bot.botSpeed) || 1) * (1.3 - skill * 0.4), 0.7, 1.6),
+      speed: clamp((Number(bot.botSpeed) || 1) * (1.3 - skill * 0.4), 0.7, 1.4),
       useThreshold: skill > 0.6 ? 3 : 2,
       mistakeRate: (1 - skill) * 0.18,
-      afkRate: (1 - skill) * 0.03,
+      afkRate: 0, // Bot hiçbir turda donmasın, her tur mutlaka oynasın
       emojiRate: Number(bot.botEmojiRate) || 0.04,
       endgameAware: skill > 0.45,
     };
@@ -323,8 +321,9 @@ function createBotSystem(ctx) {
   }
 
   function findBotPlayer(room) {
+    if (!room || !room.players) return null;
     for (const [id, player] of Object.entries(room.players)) {
-      if (player.isBot) return { id, player };
+      if (player && player.isBot) return { id, player };
     }
     return null;
   }
@@ -380,7 +379,7 @@ function createBotSystem(ctx) {
       return { action: 'DRAW_CARD' };
     }
 
-    // 3) Sayı kartı: sunucu kuralı gereği uygun yuva açıksa yerleştirmek zorunlu
+    // 3) Sayı kartı: sunucu kuralı gereği uygun yuva kapalıysa yerleştirmek zorunlu
     if (held.type === 'NUMBER') {
       const v = held.value;
       if (v >= 1 && v <= ctx.SLOT_COUNT && me.slots[v - 1] && !me.slots[v - 1].revealed) {
@@ -395,25 +394,24 @@ function createBotSystem(ctx) {
       oppOpen >= 6 ||
       saved.length >= 4 ||
       (endgame && oppOpen > 0);
-    if (cfg.skill < 0.4 && oppOpen >= 1 && Math.random() < 0.6) use = true; // acemiler hemen kullanır
+    if (cfg.skill < 0.4 && oppOpen >= 1 && Math.random() < 0.6) use = true;
     if (mistake) use = !use;
     if (use && oppOpen > 0) return { action: 'ACTIVATE_SPECIAL_CARD', source: 'HELD' };
     return { action: 'KEEP_SPECIAL_CARD' };
   }
 
-  // İnsan gibi düşünme süresi (ms).
   function thinkDelay(action, cfg) {
     const ranges = {
-      DRAW_CARD: [1100, 2600],
-      PLACE_CARD: [900, 2100],
-      DISCARD_CARD: [800, 1900],
-      KEEP_SPECIAL_CARD: [1400, 3000],
-      ACTIVATE_SPECIAL_CARD: [1500, 3300],
-      FLIP_OPPONENT_SLOT: [1000, 2400],
+      DRAW_CARD: [900, 2100],
+      PLACE_CARD: [800, 1800],
+      DISCARD_CARD: [700, 1600],
+      KEEP_SPECIAL_CARD: [1100, 2400],
+      ACTIVATE_SPECIAL_CARD: [1200, 2600],
+      FLIP_OPPONENT_SLOT: [900, 2000],
     };
-    const [a, b] = ranges[action] || [1000, 2200];
+    const [a, b] = ranges[action] || [900, 1900];
     let d = (a + Math.random() * (b - a)) * cfg.speed;
-    if (Math.random() < 0.07) d += 1500 + Math.random() * 3000; // dalgınlık
+    if (Math.random() < 0.05) d += 1000 + Math.random() * 1500;
     return Math.round(d);
   }
 
@@ -421,27 +419,43 @@ function createBotSystem(ctx) {
   // SIRA YÖNETİMİ
   // -------------------------------------------------------------------------
 
+  function clearBotTimer(st) {
+    if (st && st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+  }
+
   function scheduleStep(room, opts = {}) {
     if (!room || room.isFinished) return;
     const found = findBotPlayer(room);
     if (!found) return;
     const { id, player } = found;
-    if (room.turnPlayerId !== id) return;
     const st = player.bot;
-    if (!st || st.timer) return;
+    if (!st) return;
+
+    if (room.turnPlayerId !== id) {
+      clearBotTimer(st);
+      return;
+    }
+
+    if (opts.force) {
+      clearBotTimer(st);
+    }
+    if (st.timer) return;
 
     const safe = opts.safe === true;
     const decision = decide(room, player, safe);
     if (!decision) return;
 
-    // Bazen (acemi botlarda daha sık) sıra boşa geçer, süre dolar. İnsan gibi.
-    if (!safe && decision.action === 'DRAW_CARD' && Math.random() < st.cfg.afkRate) return;
+    if (!safe && st.cfg.afkRate > 0 && decision.action === 'DRAW_CARD' && Math.random() < st.cfg.afkRate) {
+      return;
+    }
 
     const introLeft = Math.max(0, room.startedAt + ctx.INTRO_DELAY_MS - Date.now());
     const wanted = introLeft + thinkDelay(decision.action, st.cfg);
-    // Süre dolmasın diye sınırla.
-    const turnLeft = (room.turnEndsAt || 0) - Date.now();
-    const delay = Math.min(wanted, Math.max(400, turnLeft - 1800));
+    const turnLeft = Math.max(800, (room.turnEndsAt || Date.now() + 10000) - Date.now());
+    const delay = Math.max(450, Math.min(wanted, turnLeft - 1500));
 
     st.timer = setTimeout(() => {
       st.timer = null;
@@ -455,14 +469,30 @@ function createBotSystem(ctx) {
     const player = room.players[botId];
     if (!player || room.turnPlayerId !== botId) return;
 
+    if (!player.ws.roomId) {
+      player.ws.roomId = roomId;
+    }
+
     const decision = decide(room, player, safe);
     if (!decision) return;
 
-    ctx.handleGameAction(player.ws, decision);
+    try {
+      ctx.handleGameAction(player.ws, decision);
+    } catch (err) {
+      console.error(`[🤖 BOT] Hamle hatası (${roomId}): ${err.message}`);
+      scheduleStep(room, { safe: true, force: true });
+      return;
+    }
+
+    // Hala sıra bottaysa ve bir sonraki adım planlanmadıysa garanti planla
+    if (!room.isFinished && room.turnPlayerId === botId && player.bot && !player.bot.timer) {
+      scheduleStep(room, { safe });
+    }
 
     // Ara sıra emoji gönder (en fazla 3 kez, jeton harcamaz).
     const st = player.bot;
     if (
+      st &&
       decision.action === 'PLACE_CARD' &&
       st.emojiSent < 3 &&
       Math.random() < st.cfg.emojiRate
@@ -481,16 +511,20 @@ function createBotSystem(ctx) {
     }
   }
 
-  // Sunucu botun hamlesini reddederse güvenli moda geç.
   function handleInvalid(botWs) {
     const room = ctx.rooms.get(botWs.roomId);
     if (!room || room.isFinished) return;
     const found = findBotPlayer(room);
     if (!found) return;
     const st = found.player.bot;
+    if (!st) return;
     st.invalid += 1;
-    if (st.invalid > 3) return;
-    setTimeout(() => scheduleStep(room, { safe: true }), 300);
+    if (st.invalid > 5) return;
+    clearBotTimer(st);
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      scheduleStep(room, { safe: true, force: true });
+    }, 350);
   }
 
   // ---- index.js'in çağırdığı kancalar ----
@@ -499,7 +533,9 @@ function createBotSystem(ctx) {
     if (!room || !room.hasBot) return;
     if (eventMeta && eventMeta.kind === 'PLAYER_EMOJI') return;
     const found = findBotPlayer(room);
-    if (found && found.player.bot) found.player.bot.invalid = 0;
+    if (found && found.player.bot) {
+      found.player.bot.invalid = 0;
+    }
     scheduleStep(room);
   }
 
@@ -529,7 +565,7 @@ function createBotSystem(ctx) {
   function tryStartBotMatch(entry, attempt) {
     const ws = entry.ws;
     if (!ws || ws.readyState !== ctx.WebSocket.OPEN) return;
-    if (!ctx.isQueued(entry)) return; // eşleşti, iptal etti veya çıktı
+    if (!ctx.isQueued(entry)) return;
     const bot = pickBot(entry.profile, entry.uid);
     if (!bot) {
       if (attempt < 5) setTimeout(() => tryStartBotMatch(entry, attempt + 1), 3000);
@@ -572,6 +608,7 @@ function createBotSystem(ctx) {
       return;
     }
 
+    botWs.roomId = room.roomId;
     room.hasBot = true;
     const botPlayer = room.players[botWs.id];
     botPlayer.isBot = true;
@@ -587,7 +624,7 @@ function createBotSystem(ctx) {
     console.log(
       `[🤖 BOT] ${entry.playerName} ↔ ${bot.username} (${bot.leagueTier}, beceri ${cfg.skill.toFixed(2)}) | Oda: ${room.roomId}`,
     );
-    scheduleStep(room);
+    scheduleStep(room, { force: true });
   }
 
   // -------------------------------------------------------------------------

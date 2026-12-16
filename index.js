@@ -27,6 +27,7 @@ try {
 
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
+const RECONNECT_GRACE_MS = 3500;
 const MAX_NAME_LENGTH = 16;
 const MATCH_DURATION_MS = 3 * 60 * 1000;
 const TURN_DURATION_MS = 15 * 1000;
@@ -1352,6 +1353,7 @@ const privateRooms = new Map();
 const privateInvites = new Map();
 const friendsSeriesSessions = new Map();
 const memoryFriendRequests = new Map();
+const pendingDisconnectTimers = new Map();
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
@@ -1975,6 +1977,7 @@ wss.on('connection', (ws) => {
   ws.id = randomUUID();
   ws.roomId = null;
   ws.isAlive = true;
+  ws.superseded = false;
 
   ws.on('pong', () => {
     ws.isAlive = true;
@@ -2054,14 +2057,14 @@ wss.on('connection', (ws) => {
         break;
 
       case 'FORFEIT_MATCH':
-        handleDisconnectInRoom(ws, 'PLAYER_FORFEITED');
+        handleDisconnectInRoom(ws, 'PLAYER_FORFEITED', true);
         break;
 
       case 'LEAVE_ROOM':
         if (data.roomId && ws.roomId && String(data.roomId) !== String(ws.roomId)) {
           break;
         }
-        handleDisconnectInRoom(ws, 'OPPONENT_LEFT');
+        handleDisconnectInRoom(ws, 'OPPONENT_LEFT', true);
         break;
 
       case 'GAME_ACTION':
@@ -2073,7 +2076,11 @@ wss.on('connection', (ws) => {
         break;
 
       case 'REQUEST_STATE': {
-        const room = rooms.get(ws.roomId);
+        let room = rooms.get(ws.roomId);
+        if (!room && ws.uid) {
+          rebindPlayerSocket(ws, ws.uid);
+          room = rooms.get(ws.roomId);
+        }
         if (room) broadcastRoomState(room, { kind: 'SYNC' });
         break;
       }
@@ -2103,9 +2110,10 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    if (ws.superseded) return;
     removeFromQueue(ws);
     handlePrivateRoomLeave(ws);
-    handleDisconnectInRoom(ws, 'OPPONENT_LEFT');
+    handleDisconnectInRoom(ws, 'OPPONENT_LEFT', false);
   });
 
   ws.on('error', (err) => {
@@ -2157,11 +2165,95 @@ async function verifyClientAuth(request) {
   throw new Error('AUTH_REQUIRED');
 }
 
+function clearPendingDisconnectForUid(uid) {
+  const timer = pendingDisconnectTimers.get(uid);
+  if (timer) {
+    clearTimeout(timer);
+    pendingDisconnectTimers.delete(uid);
+  }
+}
+
+function rebindPlayerSocket(newWs, uid) {
+  if (!uid) return false;
+  clearPendingDisconnectForUid(uid);
+
+  for (const client of wss.clients) {
+    if (client !== newWs && client.uid === uid) {
+      client.superseded = true;
+      client.roomId = null;
+      client.privateRoomId = null;
+      try {
+        client.terminate();
+      } catch (_) {}
+    }
+  }
+
+  const queued = matchmakingQueue.find((entry) => entry.uid === uid);
+  if (queued && queued.ws !== newWs) {
+    queued.ws = newWs;
+  }
+
+  for (const room of rooms.values()) {
+    if (room.isFinished) continue;
+    const oldPlayerId = Object.keys(room.players).find(
+      (pid) => room.players[pid]?.uid === uid,
+    );
+    if (!oldPlayerId) continue;
+
+    const playerState = room.players[oldPlayerId];
+    const oppId = Object.keys(room.players).find((pid) => pid !== oldPlayerId);
+    const oppState = room.players[oppId];
+
+    if (oldPlayerId !== newWs.id) {
+      room.players[newWs.id] = playerState;
+      delete room.players[oldPlayerId];
+      if (room.turnPlayerId === oldPlayerId) {
+        room.turnPlayerId = newWs.id;
+      }
+    }
+
+    playerState.ws = newWs;
+    newWs.roomId = room.roomId;
+    newWs.privateRoomId = null;
+    newWs.playerName = playerState.name;
+    newWs.avatar = playerState.avatar || null;
+
+    if (oppState) {
+      sendMatchFound(newWs, oppState.ws || { id: oppId, playerName: oppState.name }, room);
+      broadcastRoomState(room, { kind: 'SYNC' });
+    }
+    return true;
+  }
+
+  return false;
+}
+
 async function handleSocketAuthentication(ws, request) {
   try {
     const uid = await verifyClientAuth(request);
     ws.uid = uid;
-    safeSend(ws, { type: 'AUTHENTICATED', uid });
+    const reboundToRoom = rebindPlayerSocket(ws, uid);
+
+    let economySummary = null;
+    try {
+      const profile = await loadPlayerProfile(uid);
+      economySummary = {
+        coin: profile.coin,
+        diamond: profile.diamond,
+        leagueTier: profile.leagueTier,
+        leagueScore: profile.leagueScore,
+        winStreak: profile.winStreak,
+      };
+    } catch (_) {}
+
+    safeSend(ws, {
+      type: 'AUTHENTICATED',
+      uid,
+      economy: economySummary,
+      coin: economySummary?.coin,
+      diamond: economySummary?.diamond,
+      reconnected: reboundToRoom,
+    });
     notifyPendingFriendRequests(ws).catch(() => {});
   } catch (err) {
     safeSend(ws, {
@@ -2842,12 +2934,6 @@ function handlePrivateRoomLeave(ws) {
 }
 
 async function handleFindMatch(ws, request) {
-  if (ws.roomId || ws.privateRoomId) {
-    safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
-    return;
-  }
-  if (matchmakingQueue.some((p) => p.ws.id === ws.id)) return;
-
   if (!ws.uid) {
     try {
       ws.uid = await verifyClientAuth(request);
@@ -2859,6 +2945,30 @@ async function handleFindMatch(ws, request) {
       });
       return;
     }
+  }
+
+  if (rebindPlayerSocket(ws, ws.uid)) {
+    return;
+  }
+
+  if (ws.roomId || ws.privateRoomId) {
+    safeSend(ws, { type: 'ERROR', code: 'ALREADY_IN_ROOM', message: 'ALREADY_IN_ROOM' });
+    return;
+  }
+
+  const existingQueueEntry = matchmakingQueue.find(
+    (p) => p.ws.id === ws.id || p.uid === ws.uid,
+  );
+  if (existingQueueEntry) {
+    existingQueueEntry.ws = ws;
+    safeSend(ws, {
+      type: 'SEARCHING',
+      coin: existingQueueEntry.profile?.coin ?? 0,
+      winStreak: existingQueueEntry.profile?.winStreak ?? 0,
+      leagueTier: existingQueueEntry.profile?.leagueTier ?? 'BRONZE',
+      leagueScore: existingQueueEntry.profile?.leagueScore ?? 0,
+    });
+    return;
   }
 
   try {
@@ -2877,12 +2987,25 @@ async function handleFindMatch(ws, request) {
       return;
     }
 
-    const uidAlreadyPlaying = [...rooms.values()].some((room) =>
-      Object.values(room.players).some((player) => player.uid === ws.uid),
+    const uidAlreadyPlaying = [...rooms.values()].some(
+      (room) =>
+        !room.isFinished &&
+        Object.values(room.players).some((player) => player.uid === ws.uid),
     );
-    const uidAlreadyQueued = matchmakingQueue.some((player) => player.uid === ws.uid);
-    if (uidAlreadyPlaying || uidAlreadyQueued) {
-      safeSend(ws, { type: 'ERROR', code: 'ALREADY_MATCHING', message: 'Zaten eşleşme aranıyor.' });
+    const uidAlreadyQueued = matchmakingQueue.find((player) => player.uid === ws.uid);
+    if (uidAlreadyPlaying) {
+      rebindPlayerSocket(ws, ws.uid);
+      return;
+    }
+    if (uidAlreadyQueued) {
+      uidAlreadyQueued.ws = ws;
+      safeSend(ws, {
+        type: 'SEARCHING',
+        coin: profile.coin,
+        winStreak: profile.winStreak,
+        leagueTier: profile.leagueTier,
+        leagueScore: profile.leagueScore,
+      });
       return;
     }
 
@@ -3151,7 +3274,11 @@ function handleMatchTimeout(roomId) {
 }
 
 function handleGameAction(ws, data) {
-  const room = rooms.get(ws.roomId);
+  let room = rooms.get(ws.roomId);
+  if (!room && ws.uid) {
+    rebindPlayerSocket(ws, ws.uid);
+    room = rooms.get(ws.roomId);
+  }
   if (!room || room.isFinished) return;
 
   if (room.turnPlayerId !== ws.id) {
@@ -3513,22 +3640,62 @@ function handleGameAction(ws, data) {
 }
 
 function removeFromQueue(ws) {
-  matchmakingQueue = matchmakingQueue.filter((p) => p.ws.id !== ws.id);
+  matchmakingQueue = matchmakingQueue.filter(
+    (p) => p.ws.id !== ws.id && (!ws.uid || p.uid !== ws.uid),
+  );
 }
 
-function handleDisconnectInRoom(ws, reason = 'OPPONENT_LEFT') {
+function handleDisconnectInRoom(ws, reason = 'OPPONENT_LEFT', immediate = false) {
   if (!ws.roomId) return;
 
-  const room = rooms.get(ws.roomId);
+  const roomId = ws.roomId;
+  const wsId = ws.id;
+  const uid = ws.uid;
   ws.roomId = null;
+
+  const room = rooms.get(roomId);
   if (!room || room.isFinished) return;
 
-  const opponentId = Object.keys(room.players).find((id) => id !== ws.id);
-  if (opponentId) {
-    finishMatch(room, opponentId, reason);
-  } else {
-    if (room.timer) clearTimeout(room.timer);
-    if (room.turnTimer) clearTimeout(room.turnTimer);
-    rooms.delete(room.roomId);
+  const finalizeDisconnect = () => {
+    if (uid) pendingDisconnectTimers.delete(uid);
+    const activeRoom = rooms.get(roomId);
+    if (!activeRoom || activeRoom.isFinished) return;
+
+    const currentPlayerId = uid
+      ? Object.keys(activeRoom.players).find(
+          (id) => activeRoom.players[id]?.uid === uid,
+        )
+      : wsId;
+    if (!currentPlayerId) return;
+
+    const playerEntry = activeRoom.players[currentPlayerId];
+    if (
+      !immediate &&
+      playerEntry?.ws &&
+      playerEntry.ws.readyState === WebSocket.OPEN &&
+      playerEntry.ws.id !== wsId
+    ) {
+      return;
+    }
+
+    const opponentId = Object.keys(activeRoom.players).find(
+      (id) => id !== currentPlayerId,
+    );
+    if (opponentId) {
+      finishMatch(activeRoom, opponentId, reason);
+    } else {
+      if (activeRoom.timer) clearTimeout(activeRoom.timer);
+      if (activeRoom.turnTimer) clearTimeout(activeRoom.turnTimer);
+      rooms.delete(activeRoom.roomId);
+    }
+  };
+
+  if (immediate || !uid) {
+    finalizeDisconnect();
+    return;
   }
+
+  clearPendingDisconnectForUid(uid);
+  const timer = setTimeout(finalizeDisconnect, RECONNECT_GRACE_MS);
+  pendingDisconnectTimers.set(uid, timer);
 }

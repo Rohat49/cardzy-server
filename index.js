@@ -36,6 +36,8 @@ const SLOT_COUNT = 8;
 const CARD_COLORS = ['RED', 'YELLOW', 'GREEN', 'BLUE'];
 const GAME_EMOJIS = new Set(['😄', '🔥', '👏', '😎', '😂', '😮', '💪', '❤️']);
 const FRIENDS_DAILY_MATCH_LIMIT = 10;
+const FRIENDS_COOLDOWN_HOURS = 10;
+const FRIENDS_COOLDOWN_MS = FRIENDS_COOLDOWN_HOURS * 60 * 60 * 1000;
 const FRIENDS_EXTRA_UNLOCK_DIAMONDS = 5;
 const PROFILE_FRAME_IDS = new Set([
   'winter',
@@ -2104,7 +2106,7 @@ async function handleFriendsRematchStart(ws, request) {
       ws,
       err.message === 'FRIENDS_DAILY_LIMIT' ? 'FRIENDS_DAILY_LIMIT' : 'REMATCH_FAILED',
       err.message === 'FRIENDS_DAILY_LIMIT'
-        ? 'Günlük 10 arkadaş maç hakkı doldu! 5 Elmas ile devam edebilirsin.'
+        ? `10 arkadaş maç hakkı doldu! ${FRIENDS_COOLDOWN_HOURS} saat sonra yenilenir veya ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas ile 10 hak daha açabilirsin.`
         : 'Yeni maç başlatılamadı.',
     );
   }
@@ -2113,18 +2115,27 @@ async function handleFriendsRematchStart(ws, request) {
 async function handleFriendsUnlockExtra(ws, request) {
   if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
   const seriesId = String(request?.seriesId || '').trim();
-  const session = friendsSeriesSessions.get(seriesId);
-  if (!session || session.ownerUid !== ws.uid) {
-    return privateRoomError(ws, 'NOT_ROOM_OWNER', 'Sadece oda sahibi 5 Elmas ile kilidi açabilir.');
+  let session = friendsSeriesSessions.get(seriesId);
+  let targetUid = ws.uid;
+
+  if (!session && seriesId.includes('__')) {
+    const parts = seriesId.split('__');
+    if (parts.length === 2 && parts.includes(ws.uid)) {
+      const otherUid = parts[0] === ws.uid ? parts[1] : parts[0];
+      session = await loadOrCreateFriendsSeries(ws.uid, otherUid);
+    }
+  }
+
+  if (session?.ownerUid && session.ownerUid !== ws.uid) {
+    return privateRoomError(ws, 'NOT_ROOM_OWNER', `Sadece oda sahibi ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas ile kilidi açabilir.`);
   }
 
   try {
-    const ownerProfile = await loadPlayerProfile(session.ownerUid);
-    const guestProfile = await loadPlayerProfile(session.guestUid);
+    const ownerProfile = await loadPlayerProfile(targetUid);
+    let nextDiamonds = Math.max(0, Number(ownerProfile.diamond) || 0);
 
     if (db) {
       const ownerRef = db.collection('users').doc(ownerProfile.docId);
-      const guestRef = db.collection('users').doc(guestProfile.docId);
 
       await db.runTransaction(async (tx) => {
         const ownerSnap = await tx.get(ownerRef);
@@ -2134,20 +2145,16 @@ async function handleFriendsUnlockExtra(ws, request) {
           throw new Error('INSUFFICIENT_DIAMONDS');
         }
 
+        nextDiamonds = currentDiamonds - FRIENDS_EXTRA_UNLOCK_DIAMONDS;
         tx.set(
           ownerRef,
           {
-            diamond: currentDiamonds - FRIENDS_EXTRA_UNLOCK_DIAMONDS,
+            diamond: nextDiamonds,
             friendsMatchesToday: 0,
+            friendsMatchesDate: utcDateKey(),
             friendsLevel: 1,
-          },
-          { merge: true },
-        );
-        tx.set(
-          guestRef,
-          {
-            friendsMatchesToday: 0,
-            friendsLevel: 1,
+            friendsCooldownUntilMs: 0,
+            friendsCooldownUntil: FieldValue.delete(),
           },
           { merge: true },
         );
@@ -2156,22 +2163,30 @@ async function handleFriendsUnlockExtra(ws, request) {
       if ((ownerProfile.diamond || 0) < FRIENDS_EXTRA_UNLOCK_DIAMONDS) {
         throw new Error('INSUFFICIENT_DIAMONDS');
       }
-      ownerProfile.diamond -= FRIENDS_EXTRA_UNLOCK_DIAMONDS;
+      nextDiamonds = (ownerProfile.diamond || 0) - FRIENDS_EXTRA_UNLOCK_DIAMONDS;
+      ownerProfile.diamond = nextDiamonds;
       ownerProfile.friendsMatchesToday = 0;
-      guestProfile.friendsMatchesToday = 0;
+      ownerProfile.friendsLevel = 1;
+      ownerProfile.friendsCooldownUntilMs = 0;
+      memoryUserStore.set(targetUid, ownerProfile);
     }
 
     safeSend(ws, {
       type: 'friends_series:unlocked',
       seriesId,
       cost: FRIENDS_EXTRA_UNLOCK_DIAMONDS,
+      addedMatches: FRIENDS_DAILY_MATCH_LIMIT,
+      remainingToday: FRIENDS_DAILY_MATCH_LIMIT,
+      currentDiamonds: nextDiamonds,
+      cooldownUntilMs: 0,
+      remainingCooldownMs: 0,
     });
   } catch (err) {
     privateRoomError(
       ws,
       err.message === 'INSUFFICIENT_DIAMONDS' ? 'INSUFFICIENT_DIAMONDS' : 'UNLOCK_FAILED',
       err.message === 'INSUFFICIENT_DIAMONDS'
-        ? 'Yetersiz Elmas! Devam etmek için 5 Elmas gerekiyor.'
+        ? `Yetersiz Elmas! 10 hak daha kazanmak için ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas gerekiyor.`
         : 'Ek hak açılamadı.',
     );
   }
@@ -2470,8 +2485,8 @@ async function handleSocketAuthentication(ws, request) {
   }
 }
 
-function privateRoomError(ws, code, message) {
-  safeSend(ws, { type: 'private_room:error', code, message });
+function privateRoomError(ws, code, message, extra = null) {
+  safeSend(ws, { type: 'private_room:error', code, message, ...(extra || {}) });
 }
 
 function uidIsAlreadyPlaying(uid) {
@@ -2545,53 +2560,117 @@ function utcDateKey(now = new Date()) {
   return now.toISOString().slice(0, 10);
 }
 
+function resolveCooldownUntilMs(raw = {}, nowMs = Date.now()) {
+  if (typeof raw.friendsCooldownUntilMs === 'number' && raw.friendsCooldownUntilMs > nowMs) {
+    return raw.friendsCooldownUntilMs;
+  }
+  if (raw.friendsCooldownUntil && typeof raw.friendsCooldownUntil.toMillis === 'function') {
+    const ms = raw.friendsCooldownUntil.toMillis();
+    if (ms > nowMs) return ms;
+  }
+  return 0;
+}
+
 async function getFriendsProgress(uid) {
-  const today = utcDateKey();
+  const nowMs = Date.now();
+  const today = utcDateKey(new Date(nowMs));
   const profile = await loadPlayerProfile(uid);
   let raw = profile;
   if (db) {
     const snap = await db.collection('users').doc(profile.docId).get();
     raw = snap.data() || {};
   }
-  const matchesToday = raw.friendsMatchesDate === today
+
+  let matchesToday = raw.friendsMatchesDate === today
     ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
     : 0;
+  let cooldownUntilMs = resolveCooldownUntilMs(raw, nowMs);
+
+  // 10 maç dolmuşsa ve 10 saatlik geri sayım bitmişse hakları otomatik yenile
+  if (matchesToday >= FRIENDS_DAILY_MATCH_LIMIT && cooldownUntilMs > 0 && nowMs >= cooldownUntilMs) {
+    matchesToday = 0;
+    cooldownUntilMs = 0;
+    if (db) {
+      await db.collection('users').doc(profile.docId).set({
+        friendsMatchesToday: 0,
+        friendsMatchesDate: today,
+        friendsLevel: 1,
+        friendsCooldownUntilMs: 0,
+        friendsCooldownUntil: FieldValue.delete(),
+      }, { merge: true });
+    } else {
+      profile.friendsMatchesToday = 0;
+      profile.friendsMatchesDate = today;
+      profile.friendsLevel = 1;
+      profile.friendsCooldownUntilMs = 0;
+      memoryUserStore.set(uid, profile);
+    }
+  }
+
+  const remainingCooldownMs = cooldownUntilMs > nowMs ? cooldownUntilMs - nowMs : 0;
+  const remainingToday = remainingCooldownMs > 0
+    ? 0
+    : Math.max(0, FRIENDS_DAILY_MATCH_LIMIT - matchesToday);
+
   return {
     matchesToday,
-    remainingToday: Math.max(0, FRIENDS_DAILY_MATCH_LIMIT - matchesToday),
-    level: Math.min(10, Math.max(1, matchesToday + 1)),
+    remainingToday,
+    level: Math.min(FRIENDS_DAILY_MATCH_LIMIT, Math.max(1, matchesToday + 1)),
     date: today,
+    cooldownHours: FRIENDS_COOLDOWN_HOURS,
+    cooldownUntilMs,
+    remainingCooldownMs,
+    unlockCostDiamonds: FRIENDS_EXTRA_UNLOCK_DIAMONDS,
   };
 }
 
 async function checkFriendsDailyLimit(uid) {
   const progress = await getFriendsProgress(uid);
-  if (progress.remainingToday <= 0) throw new Error('FRIENDS_DAILY_LIMIT');
+  if (progress.remainingToday <= 0) {
+    const err = new Error('FRIENDS_DAILY_LIMIT');
+    err.progress = progress;
+    throw err;
+  }
   return progress;
 }
 
 async function recordFriendsMatchProgress(room) {
-  const today = utcDateKey();
+  const nowMs = Date.now();
+  const today = utcDateKey(new Date(nowMs));
   const playerIds = Object.keys(room.players);
   const progressByUid = {};
   if (!db) {
     for (const id of playerIds) {
       const player = room.players[id];
       const profile = memoryUserStore.get(player.uid) || player.profile || {};
-      const current = profile.friendsMatchesDate === today
+      let current = profile.friendsMatchesDate === today
         ? Math.max(0, Number(profile.friendsMatchesToday) || 0)
         : 0;
+      let cooldownUntilMs = resolveCooldownUntilMs(profile, nowMs);
+      if (current >= FRIENDS_DAILY_MATCH_LIMIT && cooldownUntilMs > 0 && nowMs >= cooldownUntilMs) {
+        current = 0;
+        cooldownUntilMs = 0;
+      }
       const matchesToday = Math.min(FRIENDS_DAILY_MATCH_LIMIT, current + 1);
+      if (matchesToday >= FRIENDS_DAILY_MATCH_LIMIT) {
+        cooldownUntilMs = nowMs + FRIENDS_COOLDOWN_MS;
+      }
       profile.friendsMatchesDate = today;
       profile.friendsMatchesToday = matchesToday;
-      profile.friendsLevel = Math.min(10, matchesToday);
+      profile.friendsLevel = Math.min(FRIENDS_DAILY_MATCH_LIMIT, matchesToday);
+      profile.friendsCooldownUntilMs = cooldownUntilMs;
       memoryUserStore.set(player.uid, profile);
+      const remainingCooldownMs = cooldownUntilMs > nowMs ? cooldownUntilMs - nowMs : 0;
       progressByUid[player.uid] = {
         matchesToday,
-        remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
-        completedLevel: Math.min(10, matchesToday),
-        nextLevel: Math.min(10, matchesToday + 1),
-        isFinalLevel: matchesToday === 10,
+        remainingToday: remainingCooldownMs > 0 ? 0 : (FRIENDS_DAILY_MATCH_LIMIT - matchesToday),
+        completedLevel: Math.min(FRIENDS_DAILY_MATCH_LIMIT, matchesToday),
+        nextLevel: Math.min(FRIENDS_DAILY_MATCH_LIMIT, matchesToday + 1),
+        isFinalLevel: matchesToday >= FRIENDS_DAILY_MATCH_LIMIT,
+        cooldownHours: FRIENDS_COOLDOWN_HOURS,
+        cooldownUntilMs,
+        remainingCooldownMs,
+        unlockCostDiamonds: FRIENDS_EXTRA_UNLOCK_DIAMONDS,
       };
     }
     return progressByUid;
@@ -2611,29 +2690,47 @@ async function recordFriendsMatchProgress(room) {
     for (let i = 0; i < playerIds.length; i += 1) {
       const player = room.players[playerIds[i]];
       const raw = snapshots[i].data() || {};
-      const current = raw.friendsMatchesDate === today
+      let current = raw.friendsMatchesDate === today
         ? Math.max(0, Number(raw.friendsMatchesToday) || 0)
         : 0;
-      if (current >= FRIENDS_DAILY_MATCH_LIMIT) {
+      let cooldownUntilMs = resolveCooldownUntilMs(raw, nowMs);
+      if (current >= FRIENDS_DAILY_MATCH_LIMIT && cooldownUntilMs > 0 && nowMs >= cooldownUntilMs) {
+        current = 0;
+        cooldownUntilMs = 0;
+      }
+      if (current >= FRIENDS_DAILY_MATCH_LIMIT && cooldownUntilMs > nowMs) {
         throw new Error('FRIENDS_DAILY_LIMIT');
       }
-      const matchesToday = current + 1;
+      const matchesToday = Math.min(FRIENDS_DAILY_MATCH_LIMIT, current + 1);
+      if (matchesToday >= FRIENDS_DAILY_MATCH_LIMIT) {
+        cooldownUntilMs = nowMs + FRIENDS_COOLDOWN_MS;
+      }
+      const remainingCooldownMs = cooldownUntilMs > nowMs ? cooldownUntilMs - nowMs : 0;
       const progress = {
         matchesToday,
-        remainingToday: FRIENDS_DAILY_MATCH_LIMIT - matchesToday,
-        completedLevel: Math.min(10, matchesToday),
-        nextLevel: Math.min(10, matchesToday + 1),
-        isFinalLevel: matchesToday === 10,
+        remainingToday: remainingCooldownMs > 0 ? 0 : (FRIENDS_DAILY_MATCH_LIMIT - matchesToday),
+        completedLevel: Math.min(FRIENDS_DAILY_MATCH_LIMIT, matchesToday),
+        nextLevel: Math.min(FRIENDS_DAILY_MATCH_LIMIT, matchesToday + 1),
+        isFinalLevel: matchesToday >= FRIENDS_DAILY_MATCH_LIMIT,
+        cooldownHours: FRIENDS_COOLDOWN_HOURS,
+        cooldownUntilMs,
+        remainingCooldownMs,
+        unlockCostDiamonds: FRIENDS_EXTRA_UNLOCK_DIAMONDS,
       };
       progressByUid[player.uid] = progress;
+      const docUpdate = {
+        friendsMatchesDate: today,
+        friendsMatchesToday: matchesToday,
+        friendsLevel: progress.nextLevel,
+        friendsCooldownUntilMs: cooldownUntilMs,
+        lastFriendsMatchAt: ServerTimestamp(),
+      };
+      if (cooldownUntilMs > 0) {
+        docUpdate.friendsCooldownUntil = TimestampFromMillis(cooldownUntilMs);
+      }
       updates.push({
         ref: refs[i],
-        data: {
-          friendsMatchesDate: today,
-          friendsMatchesToday: matchesToday,
-          friendsLevel: progress.nextLevel,
-          lastFriendsMatchAt: ServerTimestamp(),
-        },
+        data: docUpdate,
       });
     }
     for (const update of updates) tx.set(update.ref, update.data, { merge: true });
@@ -2892,14 +2989,16 @@ async function handlePrivateRoomCreate(ws, request) {
     profile = await loadPlayerProfile(ws.uid);
     ownerProgress = await checkFriendsDailyLimit(ws.uid);
   } catch (error) {
+    const prog = error.progress || null;
     privateRoomError(
       ws,
       error.message === 'FRIENDS_DAILY_LIMIT'
         ? 'FRIENDS_DAILY_LIMIT'
         : 'PROFILE_LOAD_FAILED',
       error.message === 'FRIENDS_DAILY_LIMIT'
-        ? 'Bugünkü 10 arkadaş maç hakkını tamamladın.'
+        ? `10 arkadaş maç hakkın doldu! ${FRIENDS_COOLDOWN_HOURS} saat sonra yenilenir veya ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas ile 10 hak daha kazanabilirsin.`
         : 'Oyuncu profili yüklenemedi.',
+      prog ? { progress: prog, unlockCostDiamonds: FRIENDS_EXTRA_UNLOCK_DIAMONDS } : null,
     );
     return;
   }
@@ -2973,14 +3072,16 @@ async function handlePrivateRoomJoin(ws, request) {
     profile = await loadPlayerProfile(ws.uid);
     guestProgress = await checkFriendsDailyLimit(ws.uid);
   } catch (error) {
+    const prog = error.progress || null;
     privateRoomError(
       ws,
       error.message === 'FRIENDS_DAILY_LIMIT'
         ? 'FRIENDS_DAILY_LIMIT'
         : 'PROFILE_LOAD_FAILED',
       error.message === 'FRIENDS_DAILY_LIMIT'
-        ? 'Oyuncunun bugünkü arkadaş maç hakkı dolmuş.'
+        ? `Oyuncunun 10 arkadaş maç hakkı dolmuş (${FRIENDS_COOLDOWN_HOURS} saat bekleme veya ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas).`
         : 'Oyuncu profili yüklenemedi.',
+      prog ? { progress: prog, unlockCostDiamonds: FRIENDS_EXTRA_UNLOCK_DIAMONDS } : null,
     );
     return;
   }
@@ -3036,7 +3137,7 @@ async function handlePrivateRoomStart(ws, request) {
     await checkFriendsDailyLimit(room.ownerUid);
     await checkFriendsDailyLimit(room.guestUid);
   } catch (_) {
-    return privateRoomError(ws, 'FRIENDS_DAILY_LIMIT', 'Oyunculardan birinin günlük arkadaş maç hakkı dolmuş.');
+    return privateRoomError(ws, 'FRIENDS_DAILY_LIMIT', `Oyunculardan birinin 10 arkadaş maç hakkı dolmuş (${FRIENDS_COOLDOWN_HOURS} saat bekleme veya ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas).`);
   }
   startPrivateRoom(room);
 }
@@ -3088,7 +3189,7 @@ async function handlePrivateRoomInvite(ws, request) {
       ws,
       error.message === 'FRIENDS_DAILY_LIMIT' ? 'FRIENDS_DAILY_LIMIT' : 'USER_LOOKUP_FAILED',
       error.message === 'FRIENDS_DAILY_LIMIT'
-        ? 'Arkadaşının günlük maç hakkı dolmuş.'
+        ? `Arkadaşının 10 arkadaş maç hakkı dolmuş (${FRIENDS_COOLDOWN_HOURS} saat bekleme veya ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas).`
         : 'Arkadaş oyuncu doğrulanamadı.',
     );
   }

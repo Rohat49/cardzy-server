@@ -204,6 +204,85 @@ const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admi
 
 const memoryUserStore = new Map();
 
+function getFriendsPairKey(uidA, uidB) {
+  return [String(uidA || '').trim(), String(uidB || '').trim()]
+    .filter(Boolean)
+    .sort()
+    .join('__');
+}
+
+function defaultFriendsSeriesDoc(pairKey, uidA, uidB, duration = 3, rules = null) {
+  const sorted = [String(uidA || '').trim(), String(uidB || '').trim()].sort();
+  return {
+    pairKey,
+    uidLow: sorted[0] || '',
+    uidHigh: sorted[1] || '',
+    winsLow: 0,
+    winsHigh: 0,
+    draws: 0,
+    totalPlayed: 0,
+    duration: duration === 5 ? 5 : 3,
+    rules: rules || { plusOneEnabled: true, plusTwoEnabled: true },
+  };
+}
+
+async function loadOrCreateFriendsSeries(uidA, uidB, duration = 3, rules = null) {
+  const pairKey = getFriendsPairKey(uidA, uidB);
+  const sorted = [String(uidA || '').trim(), String(uidB || '').trim()].sort();
+  const base = defaultFriendsSeriesDoc(pairKey, uidA, uidB, duration, rules);
+
+  if (!db) {
+    const existing = friendsSeriesSessions.get(pairKey) || base;
+    friendsSeriesSessions.set(pairKey, existing);
+    return {
+      seriesId: pairKey,
+      pairKey,
+      uidLow: sorted[0],
+      uidHigh: sorted[1],
+      winsLow: Number(existing.winsLow) || 0,
+      winsHigh: Number(existing.winsHigh) || 0,
+      draws: Number(existing.draws) || 0,
+      totalPlayed: Number(existing.totalPlayed) || 0,
+      duration: existing.duration === 5 ? 5 : 3,
+      rules: existing.rules || base.rules,
+    };
+  }
+
+  const ref = db.collection('friendsSeries').doc(pairKey);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    await ref.set(base, { merge: true });
+    friendsSeriesSessions.set(pairKey, base);
+    return { seriesId: pairKey, ...base };
+  }
+  const d = snap.data() || {};
+  const loaded = {
+    seriesId: pairKey,
+    pairKey,
+    uidLow: sorted[0],
+    uidHigh: sorted[1],
+    winsLow: Number(d.winsLow) || 0,
+    winsHigh: Number(d.winsHigh) || 0,
+    draws: Number(d.draws) || 0,
+    totalPlayed: Number(d.totalPlayed) || 0,
+    duration: Number(d.duration) === 5 ? 5 : (duration === 5 ? 5 : 3),
+    rules: d.rules || rules || base.rules,
+  };
+  friendsSeriesSessions.set(pairKey, loaded);
+  return loaded;
+}
+
+function seriesWinsForUid(seriesObj, uid, ownerUid) {
+  if (!seriesObj) return 0;
+  if (typeof seriesObj.winsLow === 'number' && typeof seriesObj.winsHigh === 'number') {
+    return uid === seriesObj.uidLow ? seriesObj.winsLow : seriesObj.winsHigh;
+  }
+  if (typeof seriesObj.ownerWins === 'number' && typeof seriesObj.guestWins === 'number') {
+    return uid === ownerUid ? seriesObj.ownerWins : seriesObj.guestWins;
+  }
+  return 0;
+}
+
 function getLeagueIndex(leagueId) {
   const idx = LEAGUES.findIndex((l) => l.id === leagueId);
   return idx === -1 ? 0 : idx;
@@ -687,6 +766,7 @@ async function settleBotMatch(room, winnerId, reason) {
     const nextStreak = humanResult === 'WIN' ? oldStreak + 1 : 0;
     const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
     const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
+    const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && humanResult === 'LOSS';
     const stats = intelligence.recordMatch(data, {
       result: humanResult,
       durationSeconds,
@@ -1424,11 +1504,6 @@ function ensureDeckHasCards(room) {
   }
 }
 
-/**
- * Her iki oyuncu için tamamen adil, süre ve tur akışına duyarlı kart çekme oranı hesaplar.
- * Oyunların ~%70-80'inin 8 yuvanın tamamı açılarak (bazen ~1 dk, bazen 2-2.5 dk içinde)
- * sonuçlanmasını hedefler; hiçbir oyuncuya ayrıcalık tanımaz.
- */
 function calculateUsefulDrawChance(room, player) {
   const openCount = player.slots.filter((s) => s.revealed).length;
   const closedCount = SLOT_COUNT - openCount;
@@ -1440,26 +1515,21 @@ function calculateUsefulDrawChance(room, player) {
   const elapsed = Math.max(0, now - activeStart);
   const timeProgress = Math.min(1, elapsed / totalDuration);
 
-  // Taban oran: erken safhada bile seri yakalayıp ~1 dakikada bitirme şansı tanır
   let chance = 0.46;
 
-  // Kapalı yuva azaldıkça doğal olasılık düştüğü için dengeleyici artış
   if (closedCount <= 2) {
     chance += 0.14;
   } else if (closedCount <= 4) {
     chance += 0.08;
   }
 
-  // Arka arkaya boş tur geçildikçe oyuncuyu oyunda tutan telafi bonusu
   const dryStreak = Math.max(0, Number(player.dryStreak) || 0);
   chance += Math.min(0.28, dryStreak * 0.11);
 
-  // Maç süresi ilerledikçe (1.5 dk sonrası) oyunun süreye kalmadan bitmesi için kademeli hızlandırma
   if (timeProgress > 0.35) {
     chance += ((timeProgress - 0.35) / 0.65) * 0.26;
   }
 
-  // Tek seferde aşırı uzun tek taraflı serileri dengelemek için hafif fren
   const hits = Math.max(0, Number(player.consecutiveHits) || 0);
   if (hits >= 4) {
     chance -= Math.min(0.22, (hits - 3) * 0.07);
@@ -1794,34 +1864,77 @@ async function finishMatch(room, winnerId, reason) {
       }
     }
 
-    const seriesId = room.privateRoomId || room.roomId;
     const pList = Object.entries(room.players).map(([pid, p]) => ({ pid, ...p }));
     const ownerPlayer = pList.find((p) => p.uid === room.ownerUid) || pList[0];
     const guestPlayer = pList.find((p) => p.uid !== ownerPlayer.uid) || pList[1];
+    const pairKey = getFriendsPairKey(ownerPlayer?.uid, guestPlayer?.uid) || (room.privateRoomId || room.roomId);
+    const sortedUids = [ownerPlayer?.uid, guestPlayer?.uid].filter(Boolean).sort();
+    const uidLow = sortedUids[0] || '';
+    const uidHigh = sortedUids[1] || '';
 
-    seriesSession = friendsSeriesSessions.get(seriesId) || {
-      seriesId,
-      ownerUid: ownerPlayer.uid,
-      guestUid: guestPlayer.uid,
-      ownerWins: 0,
-      guestWins: 0,
-      draws: 0,
-      totalPlayed: 0,
-      duration: room.duration || 3,
-      rules: room.rules || { plusOneEnabled: true, plusTwoEnabled: true },
-    };
+    const currentSeries = await loadOrCreateFriendsSeries(
+      ownerPlayer?.uid,
+      guestPlayer?.uid,
+      room.duration || 3,
+      room.rules,
+    );
+
+    let winsLow = Number(currentSeries.winsLow) || 0;
+    let winsHigh = Number(currentSeries.winsHigh) || 0;
+    let draws = Number(currentSeries.draws) || 0;
+    let totalPlayed = Number(currentSeries.totalPlayed) || 0;
 
     if (!isForfeitOrLeave) {
-      seriesSession.totalPlayed += 1;
-      if (effectiveWinnerId === ownerPlayer.pid) {
-        seriesSession.ownerWins += 1;
-      } else if (effectiveWinnerId === guestPlayer.pid) {
-        seriesSession.guestWins += 1;
+      totalPlayed += 1;
+      const winnerUid = effectiveWinnerId ? room.players[effectiveWinnerId]?.uid : null;
+      if (winnerUid && winnerUid === uidLow) {
+        winsLow += 1;
+      } else if (winnerUid && winnerUid === uidHigh) {
+        winsHigh += 1;
       } else {
-        seriesSession.draws += 1;
+        draws += 1;
       }
-      friendsSeriesSessions.set(seriesId, seriesSession);
+
+      const updatedSeriesDoc = {
+        pairKey,
+        uidLow,
+        uidHigh,
+        winsLow,
+        winsHigh,
+        draws,
+        totalPlayed,
+        duration: room.duration || 3,
+        rules: room.rules || { plusOneEnabled: true, plusTwoEnabled: true },
+      };
+
+      friendsSeriesSessions.set(pairKey, updatedSeriesDoc);
+      if (db && pairKey) {
+        try {
+          await db.collection('friendsSeries').doc(pairKey).set(
+            {
+              ...updatedSeriesDoc,
+              updatedAt: ServerTimestamp(),
+            },
+            { merge: true },
+          );
+        } catch (err) {
+          console.warn(`[!] Arkadaş skoru kaydedilemedi (${pairKey}): ${err.message}`);
+        }
+      }
     }
+
+    seriesSession = {
+      seriesId: pairKey,
+      pairKey,
+      ownerUid: ownerPlayer?.uid,
+      guestUid: guestPlayer?.uid,
+      uidLow,
+      uidHigh,
+      winsLow,
+      winsHigh,
+      draws,
+      totalPlayed,
+    };
   } else {
     try {
       economyByUid = await settleMatch(room, effectiveWinnerId, reason);
@@ -1859,6 +1972,12 @@ async function finishMatch(room, winnerId, reason) {
 
     const economySummary = economyByUid[me.uid] || null;
     const isOwner = seriesSession ? seriesSession.ownerUid === me.uid : false;
+    const yourSeriesWins = seriesSession
+      ? seriesWinsForUid(seriesSession, me.uid, seriesSession.ownerUid)
+      : 0;
+    const oppSeriesWins = seriesSession
+      ? seriesWinsForUid(seriesSession, opp.uid, seriesSession.ownerUid)
+      : 0;
 
     safeSend(me.ws, {
       type: 'GAME_OVER',
@@ -1879,8 +1998,8 @@ async function finishMatch(room, winnerId, reason) {
             seriesId: seriesSession.seriesId,
             isOwner,
             totalPlayed: seriesSession.totalPlayed,
-            yourWins: isOwner ? seriesSession.ownerWins : seriesSession.guestWins,
-            opponentWins: isOwner ? seriesSession.guestWins : seriesSession.ownerWins,
+            yourWins: yourSeriesWins,
+            opponentWins: oppSeriesWins,
             draws: seriesSession.draws,
           }
         : null,
@@ -1898,12 +2017,21 @@ async function finishMatch(room, winnerId, reason) {
 
 async function handleFriendsRematchStart(ws, request) {
   if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
-  const seriesId = String(request?.seriesId || '').trim();
-  const session = friendsSeriesSessions.get(seriesId);
+  const requestedSeriesId = String(request?.seriesId || '').trim();
+  let session = friendsSeriesSessions.get(requestedSeriesId);
+
+  if (!session && requestedSeriesId.includes('__')) {
+    const parts = requestedSeriesId.split('__');
+    if (parts.length === 2 && parts.includes(ws.uid)) {
+      const otherUid = parts[0] === ws.uid ? parts[1] : parts[0];
+      session = await loadOrCreateFriendsSeries(ws.uid, otherUid);
+    }
+  }
+
   if (!session) {
     return privateRoomError(ws, 'SERIES_NOT_FOUND', 'Arkadaş oyun oturumu sona ermiş.');
   }
-  if (session.ownerUid !== ws.uid) {
+  if (session.ownerUid && session.ownerUid !== ws.uid) {
     return privateRoomError(ws, 'NOT_ROOM_OWNER', 'Sadece odayı kuran oyuncu başlatabilir.');
   }
 
@@ -1928,6 +2056,9 @@ async function handleFriendsRematchStart(ws, request) {
     const ownerProfile = await loadPlayerProfile(session.ownerUid);
     const guestProfile = await loadPlayerProfile(session.guestUid);
 
+    const pairKey = getFriendsPairKey(session.ownerUid, session.guestUid) || session.seriesId;
+    await loadOrCreateFriendsSeries(session.ownerUid, session.guestUid, session.duration, session.rules);
+
     const p1 = {
       ws: ownerWs,
       playerName: cleanName(ownerProfile.username),
@@ -1942,7 +2073,7 @@ async function handleFriendsRematchStart(ws, request) {
     };
 
     const match = createMatchRoom(p1, p2, {
-      roomId: seriesId,
+      roomId: pairKey,
       ownerUid: session.ownerUid,
       duration: session.duration,
       rules: session.rules,
@@ -1956,15 +2087,15 @@ async function handleFriendsRematchStart(ws, request) {
     safeSend(ownerWs, {
       ...buildMatchFoundPayload(ownerWs, guestWs, match),
       type: 'private_room:started',
-      privateRoomCode: seriesId,
-      seriesId,
+      privateRoomCode: pairKey,
+      seriesId: pairKey,
       isOwner: true,
     });
     safeSend(guestWs, {
       ...buildMatchFoundPayload(guestWs, ownerWs, match),
       type: 'private_room:started',
-      privateRoomCode: seriesId,
-      seriesId,
+      privateRoomCode: pairKey,
+      seriesId: pairKey,
       isOwner: false,
       opponentName: p1.playerName,
     });
@@ -2307,7 +2438,6 @@ async function handleSocketAuthentication(ws, request) {
   try {
     const uid = await verifyClientAuth(request);
     ws.uid = uid;
-    // Oyun ortasında soket yeniden bağlandıysa ekranı sıfırlayan MATCH_FOUND tekrar atılmaz, sadece SYNC atılır
     const reboundToRoom = rebindPlayerSocket(ws, uid, false);
 
     let economySummary = null;
@@ -2866,6 +2996,8 @@ async function handlePrivateRoomJoin(ws, request) {
   ws.playerName = room.guestName;
   ws.avatar = room.guestAvatar;
 
+  await loadOrCreateFriendsSeries(room.ownerUid, room.guestUid, room.duration, room.rules);
+
   safeSend(room.ownerWs, {
     type: 'private_room:player_joined',
     roomId,
@@ -3023,7 +3155,6 @@ async function handleFindMatch(ws, request) {
     }
   }
 
-  // Kullanıcı zaten aktif bir odadaysa (örneğin yeniden bağlandıysa), MATCH_FOUND gönder ki ekran açılsın
   if (rebindPlayerSocket(ws, ws.uid, true)) {
     return;
   }
@@ -3135,12 +3266,15 @@ function createMatchRoom(p1, p2, privateConfig = null) {
 
   const p1Slots = createInitialSlots(deck);
   const p2Slots = createInitialSlots(deck);
+  const pairKey = privateConfig
+    ? (getFriendsPairKey(p1.profile.uid, p2.profile.uid) || privateConfig.roomId)
+    : null;
 
   const roomState = {
     roomId,
     matchSource: privateConfig ? 'friends' : 'matchmaking',
     gameMode: privateConfig ? 'private_room' : 'classic',
-    privateRoomId: privateConfig?.roomId || null,
+    privateRoomId: pairKey,
     ownerUid: privateConfig?.ownerUid || p1.profile.uid || null,
     duration: durationMinutes,
     rules: privateConfig?.rules || null,
@@ -3259,8 +3393,11 @@ function startPrivateRoom(room) {
       profile: guestProfile,
     };
     room.status = 'started';
+    const pairKey = getFriendsPairKey(room.ownerUid, room.guestUid) || room.roomId;
+    await loadOrCreateFriendsSeries(room.ownerUid, room.guestUid, room.duration, room.rules);
+
     const match = createMatchRoom(p1, p2, {
-      roomId: room.roomId,
+      roomId: pairKey,
       ownerUid: room.ownerUid,
       duration: room.duration,
       rules: room.rules,
@@ -3273,15 +3410,15 @@ function startPrivateRoom(room) {
     const ownerRoomPayload = {
       ...buildMatchFoundPayload(room.ownerWs, room.guestWs, match),
       type: 'private_room:started',
-      privateRoomCode: room.roomId,
-      seriesId: room.roomId,
+      privateRoomCode: pairKey,
+      seriesId: pairKey,
       isOwner: true,
     };
     const guestRoomPayload = {
       ...buildMatchFoundPayload(room.guestWs, room.ownerWs, match),
       type: 'private_room:started',
-      privateRoomCode: room.roomId,
-      seriesId: room.roomId,
+      privateRoomCode: pairKey,
+      seriesId: pairKey,
       isOwner: false,
       opponentName: room.ownerName,
     };

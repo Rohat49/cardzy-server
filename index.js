@@ -409,6 +409,12 @@ async function loadPlayerProfile(uid) {
     profileFrame: PROFILE_FRAME_IDS.has(raw.profileFrame)
       ? raw.profileFrame
       : 'default',
+    country: typeof raw.country === 'string' && raw.country.trim()
+      ? raw.country.trim()
+      : null,
+    countryFlag: typeof raw.countryFlag === 'string' && raw.countryFlag.trim()
+      ? raw.countryFlag.trim()
+      : null,
     coin: typeof raw.coin === 'number' ? raw.coin : 1000,
     diamond: typeof raw.diamond === 'number' ? raw.diamond : 1,
     winStreak: typeof raw.winStreak === 'number' ? raw.winStreak : 0,
@@ -2566,6 +2572,7 @@ function friendEntry(profile) {
     username: profile.username,
     avatar: profile.avatar || null,
     profileFrame: profile.profileFrame || 'default',
+    countryFlag: profile.countryFlag || null,
   };
 }
 
@@ -2791,6 +2798,7 @@ async function notifyPendingFriendRequests(ws) {
       fromUsername: request.fromUsername,
       fromAvatar: request.fromAvatar || null,
       fromProfileFrame: request.fromProfileFrame || 'default',
+      fromCountryFlag: request.fromCountryFlag || null,
     });
   }
 }
@@ -2842,6 +2850,7 @@ async function handleFriendRequestSend(ws, request) {
           fromUsername: sender.username,
           fromAvatar: sender.avatar || null,
           fromProfileFrame: sender.profileFrame || 'default',
+          fromCountryFlag: sender.countryFlag || null,
         });
       } else {
         notifyUid(ws.uid, {
@@ -2851,6 +2860,7 @@ async function handleFriendRequestSend(ws, request) {
           fromUsername: target.profile.username,
           fromAvatar: target.profile.avatar || null,
           fromProfileFrame: target.profile.profileFrame || 'default',
+          fromCountryFlag: target.profile.countryFlag || null,
         });
       }
       safeSend(ws, { type: 'friend_request:sent', status: 'already_pending' });
@@ -2863,6 +2873,7 @@ async function handleFriendRequestSend(ws, request) {
       fromUsername: sender.username,
       fromAvatar: sender.avatar || null,
       fromProfileFrame: sender.profileFrame || 'default',
+      fromCountryFlag: sender.countryFlag || null,
       toUid: target.uid,
       toUsername: target.profile.username,
       status: 'pending',
@@ -2883,6 +2894,7 @@ async function handleFriendRequestSend(ws, request) {
       fromUsername: sender.username,
       fromAvatar: sender.avatar || null,
       fromProfileFrame: sender.profileFrame || 'default',
+      fromCountryFlag: sender.countryFlag || null,
     });
     safeSend(ws, { type: 'friend_request:sent', status: 'sent', username: target.profile.username });
   } catch (error) {
@@ -3208,6 +3220,7 @@ async function handlePrivateRoomInvite(ws, request) {
           inviterName: room.ownerName,
           inviterAvatar: ownerProfile.avatar || null,
           inviterFrame: ownerProfile.profileFrame || 'default',
+          inviterCountryFlag: ownerProfile.countryFlag || null,
           duration: room.duration,
           rules: room.rules,
           expiresAt: Date.now() + 60 * 1000,

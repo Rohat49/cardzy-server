@@ -1715,7 +1715,9 @@ function broadcastRoomState(room, eventMeta = null) {
         name: me.name,
         avatar: me.avatar || null,
         profileFrame: me.profileFrame || 'default',
+        countryFlag: me.countryFlag || null,
         heldCard: me.heldCard,
+
         savedSpecialCards: me.savedSpecialCards || [],
         pendingFlipCount: me.pendingFlipCount || 0,
         mustDiscard: me.heldCard && me.heldCard.type === 'NUMBER'
@@ -1729,7 +1731,9 @@ function broadcastRoomState(room, eventMeta = null) {
         name: opp.name,
         avatar: opp.avatar || null,
         profileFrame: opp.profileFrame || 'default',
+        countryFlag: opp.countryFlag || null,
         heldCard: opp.heldCard,
+
         savedSpecialCards: opp.savedSpecialCards || [],
         pendingFlipCount: opp.pendingFlipCount || 0,
         openCount: opp.slots.filter((s) => s.revealed).length,
@@ -3453,7 +3457,9 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         name: p1.playerName,
         avatar: p1.profile.avatar || null,
         profileFrame: p1.profile.profileFrame || 'default',
+        countryFlag: p1.profile.countryFlag || null,
         uid: p1.profile.uid || '',
+
         docId: p1.profile.docId,
         startingCoins: Number(p1.profile.coin) || 0,
         playerSkillRating: p1.profile.playerSkillRating || 1000,
@@ -3473,7 +3479,9 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         name: p2.playerName,
         avatar: p2.profile.avatar || null,
         profileFrame: p2.profile.profileFrame || 'default',
+        countryFlag: p2.profile.countryFlag || null,
         uid: p2.profile.uid || '',
+
         docId: p2.profile.docId,
         startingCoins: Number(p2.profile.coin) || 0,
         playerSkillRating: p2.profile.playerSkillRating || 1000,
@@ -3603,9 +3611,12 @@ function buildMatchFoundPayload(targetWs, opponentWs, roomState) {
     yourName: me.name,
     yourAvatar: me.avatar || null,
     yourFrame: me.profileFrame || 'default',
+    yourCountryFlag: me.countryFlag || null,
     opponentName: opponentWs.playerName,
     opponentAvatar: opp.avatar || null,
     opponentFrame: opp.profileFrame || 'default',
+    opponentCountryFlag: opp.countryFlag || null,
+
     friendsLevel: roomState.friendsLevelByUid?.[me.uid] || 1,
     isFriendsContinuation: roomState.isFriendsContinuation === true,
     isYourTurn: roomState.turnPlayerId === targetWs.id,

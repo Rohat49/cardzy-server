@@ -1899,6 +1899,8 @@ async function finishMatch(room, winnerId, reason) {
 
       const updatedSeriesDoc = {
         pairKey,
+        ownerUid: ownerPlayer?.uid,
+        guestUid: guestPlayer?.uid,
         uidLow,
         uidHigh,
         winsLow,
@@ -2027,13 +2029,24 @@ async function handleFriendsRematchStart(ws, request) {
     if (parts.length === 2 && parts.includes(ws.uid)) {
       const otherUid = parts[0] === ws.uid ? parts[1] : parts[0];
       session = await loadOrCreateFriendsSeries(ws.uid, otherUid);
+      session.ownerUid = ws.uid;
+      session.guestUid = otherUid;
     }
   }
 
   if (!session) {
     return privateRoomError(ws, 'SERIES_NOT_FOUND', 'Arkadaş oyun oturumu sona ermiş.');
   }
-  if (session.ownerUid && session.ownerUid !== ws.uid) {
+
+  if (!session.ownerUid || !session.guestUid) {
+    const parts = String(session.pairKey || requestedSeriesId).split('__');
+    if (parts.length === 2) {
+      session.ownerUid = ws.uid;
+      session.guestUid = parts[0] === ws.uid ? parts[1] : parts[0];
+    }
+  }
+
+  if (session.ownerUid !== ws.uid) {
     return privateRoomError(ws, 'NOT_ROOM_OWNER', 'Sadece odayı kuran oyuncu başlatabilir.');
   }
 
@@ -2047,13 +2060,28 @@ async function handleFriendsRematchStart(ws, request) {
   if (!ownerWs || !guestWs) {
     return privateRoomError(ws, 'OPPONENT_OFFLINE', 'Arkadaşın şu an çevrimdışı.');
   }
+
+  for (const activeRoom of [...rooms.values()]) {
+    if (activeRoom.isFinished) continue;
+    const hasOwner = Object.values(activeRoom.players).some((p) => p.uid === session.ownerUid);
+    const hasGuest = Object.values(activeRoom.players).some((p) => p.uid === session.guestUid);
+    if ((hasOwner || hasGuest) && activeRoom.matchSource === 'friends') {
+      activeRoom.isFinished = true;
+      if (activeRoom.timer) clearTimeout(activeRoom.timer);
+      if (activeRoom.turnTimer) clearTimeout(activeRoom.turnTimer);
+      rooms.delete(activeRoom.roomId);
+      ownerWs.roomId = null;
+      guestWs.roomId = null;
+    }
+  }
+
   if (ownerWs.roomId || guestWs.roomId) {
     return privateRoomError(ws, 'ALREADY_IN_MATCH', 'Oyunculardan biri zaten bir maçta.');
   }
 
   try {
     const ownerProgress = await checkFriendsDailyLimit(session.ownerUid);
-    const guestProgress = await checkFriendsDailyLimit(session.guestUid);
+    const guestProgress = await getFriendsProgress(session.guestUid);
 
     const ownerProfile = await loadPlayerProfile(session.ownerUid);
     const guestProfile = await loadPlayerProfile(session.guestUid);
@@ -2637,7 +2665,10 @@ async function checkFriendsDailyLimit(uid) {
 async function recordFriendsMatchProgress(room) {
   const nowMs = Date.now();
   const today = utcDateKey(new Date(nowMs));
-  const playerIds = Object.keys(room.players);
+  const ownerOnlyIds = Object.keys(room.players).filter(
+    (id) => room.players[id]?.uid === room.ownerUid,
+  );
+  const playerIds = ownerOnlyIds.length > 0 ? ownerOnlyIds : [Object.keys(room.players)[0]];
   const progressByUid = {};
   if (!db) {
     for (const id of playerIds) {
@@ -3253,6 +3284,18 @@ async function handleFindMatch(ws, request) {
         message: 'Oyuncu oturumu doğrulanamadı.',
       });
       return;
+    }
+  }
+
+  for (const activeRoom of [...rooms.values()]) {
+    if (activeRoom.isFinished || activeRoom.matchSource !== 'friends') continue;
+    const pid = Object.keys(activeRoom.players).find(
+      (id) => activeRoom.players[id]?.uid === ws.uid,
+    );
+    if (pid) {
+      const oppId = Object.keys(activeRoom.players).find((id) => id !== pid);
+      await finishMatch(activeRoom, oppId || null, 'OPPONENT_LEFT');
+      ws.roomId = null;
     }
   }
 

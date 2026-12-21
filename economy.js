@@ -3,6 +3,7 @@
 const MINIMUM_MATCH_BALANCE = 100;
 const WIN_REWARD = 180;
 const LOSS_PENALTY = 100;
+const EMOJI_COST = 10;
 
 function canEnterMatch(balance) {
   return Number.isFinite(Number(balance)) && Number(balance) >= MINIMUM_MATCH_BALANCE;
@@ -34,6 +35,16 @@ function coinsForResult(result, balance) {
   };
 }
 
+function coinsAfterEmoji(balance) {
+  const numericBalance = Number(balance);
+  if (!Number.isFinite(numericBalance)) {
+    throw new Error('INVALID_COIN_BALANCE');
+  }
+  const current = Math.max(0, Math.trunc(numericBalance));
+  if (current < EMOJI_COST) throw new Error('INSUFFICIENT_COINS');
+  return current - EMOJI_COST;
+}
+
 function cachedMatchEconomy(ledger) {
   return ledger && ledger.economyByUid && typeof ledger.economyByUid === 'object'
     ? ledger.economyByUid
@@ -44,7 +55,9 @@ module.exports = {
   MINIMUM_MATCH_BALANCE,
   WIN_REWARD,
   LOSS_PENALTY,
+  EMOJI_COST,
   canEnterMatch,
   coinsForResult,
+  coinsAfterEmoji,
   cachedMatchEconomy,
 };

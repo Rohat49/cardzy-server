@@ -1112,6 +1112,8 @@ const AD_ERROR_MESSAGES = {
   CHEST_LIMIT: 'Bugünkü sandık haklarını kullandın.',
   CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
   CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
+  MATCH_BONUS_UNAVAILABLE: 'Bu maç için bonus yok.',
+  MATCH_BONUS_CLAIMED: 'Bu maçın bonusu zaten alındı.',
   AD_REWARD_NOT_ELIGIBLE: 'Şu an reklam ödülü için uygun değilsin.',
   AD_REWARD_LIMIT: 'Bugünkü reklam hakkın doldu.',
   AD_REWARD_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
@@ -1130,6 +1132,46 @@ async function authenticateHttpRequest(req) {
   if (!authReady || !firebaseAuth) throw new Error('AUTH_UNAVAILABLE');
   const decoded = await firebaseAuth.verifyIdToken(match[1].trim());
   return decoded.uid;
+}
+
+// Maç sonu reklam bonusu: kazanana kazancı kadar, kaybedene kaybının yarısı.
+// Tutarı maç kaydı belirler; aynı maç için bir kez verilir.
+const MATCH_BONUS_WINDOW_MS = 30 * 60 * 1000;
+
+async function claimMatchBonus(uid, roomId) {
+  if (typeof roomId !== 'string' || !/^[\w-]{1,64}$/.test(roomId)) {
+    throw new Error('MATCH_BONUS_UNAVAILABLE');
+  }
+  if (!db) throw new Error('MATCH_BONUS_UNAVAILABLE');
+  const { docId } = await loadPlayerProfile(uid);
+  const userRef = db.collection('users').doc(docId);
+  const ledgerRef = db.collection('matchResults').doc(roomId);
+
+  return db.runTransaction(async (tx) => {
+    const [ledgerSnap, userSnap] = await Promise.all([tx.get(ledgerRef), tx.get(userRef)]);
+    const ledger = ledgerSnap.data();
+    const result = ledger?.economyByUid?.[uid];
+    const data = userSnap.data();
+    if (!result || ledger.matchSource === 'friends') throw new Error('MATCH_BONUS_UNAVAILABLE');
+    if (!data || data.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    if (ledger.bonusByUid?.[uid] !== undefined) throw new Error('MATCH_BONUS_CLAIMED');
+    if (Date.now() - (ledger.settledAt?.toMillis?.() || 0) > MATCH_BONUS_WINDOW_MS) {
+      throw new Error('MATCH_BONUS_UNAVAILABLE');
+    }
+
+    const earned = Math.max(0, Number(result.goldEarned) || 0);
+    const lost = Math.max(0, Number(result.goldLost) || 0);
+    const reward = earned || Math.round(lost / 2);
+    if (reward <= 0) throw new Error('MATCH_BONUS_UNAVAILABLE');
+
+    const nextCoins = Math.max(0, Number(data.coin) || 0) + reward;
+    tx.set(userRef, {
+      coin: nextCoins,
+      leagueScore: calculateLeagueScore({ ...data, coin: nextCoins }),
+    }, { merge: true });
+    tx.set(ledgerRef, { bonusByUid: { [uid]: reward } }, { merge: true });
+    return { reward, currentCoins: nextCoins };
+  });
 }
 
 async function handleAdHttp(req, res, path) {
@@ -1155,6 +1197,12 @@ async function handleAdHttp(req, res, path) {
     if (path === '/chest-reward') {
       const chest = await claimChestReward(uid);
       sendJson(res, 200, { ok: true, ...chest });
+      return;
+    }
+
+    if (path === '/match-bonus') {
+      const { roomId } = await readJsonBody(req);
+      sendJson(res, 200, { ok: true, ...(await claimMatchBonus(uid, roomId)) });
       return;
     }
 
@@ -1430,7 +1478,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if ((path === '/ad-reward' || path === '/chest-reward') && req.method === 'POST') {
+  if (['/ad-reward', '/chest-reward', '/match-bonus'].includes(path) && req.method === 'POST') {
     handleAdHttp(req, res, path);
     return;
   }
@@ -1839,10 +1887,19 @@ async function handleSendEmoji(ws, data) {
   broadcastRoomState(room, { kind: 'PLAYER_EMOJI', actorId, emoji: data.emoji });
 }
 
+// Sunucuda eski economy.js kalsa bile emoji ücreti (10 altın) çalışsın.
+const coinsAfterEmoji = economy.coinsAfterEmoji || ((balance) => {
+  const numericBalance = Number(balance);
+  if (!Number.isFinite(numericBalance)) throw new Error('INVALID_COIN_BALANCE');
+  const current = Math.max(0, Math.trunc(numericBalance));
+  if (current < 10) throw new Error('INSUFFICIENT_COINS');
+  return current - 10;
+});
+
 async function chargeForEmoji(uid, player) {
   if (!db) {
     const memProfile = memoryUserStore.get(uid) || { coin: 1000 };
-    memProfile.coin = economy.coinsAfterEmoji(memProfile.coin);
+    memProfile.coin = coinsAfterEmoji(memProfile.coin);
     memoryUserStore.set(uid, memProfile);
     return memProfile.coin;
   }
@@ -1863,7 +1920,7 @@ async function chargeForEmoji(uid, player) {
       throw new Error('PLAYER_PROFILE_NOT_FOUND');
     }
 
-    const nextCoins = economy.coinsAfterEmoji(profile.coin ?? 0);
+    const nextCoins = coinsAfterEmoji(profile.coin ?? 0);
     tx.set(playerRef, { uid, coin: nextCoins }, { merge: true });
     return nextCoins;
   });

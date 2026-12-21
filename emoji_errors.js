@@ -15,6 +15,10 @@ const FIRESTORE_CODES = new Set([1, 4, 7, 8, 10, 13, 14, 16]);
 function emojiErrorCode(error) {
   if (EXPECTED.has(error?.message)) return error.message;
   if (FIRESTORE_CODES.has(error?.code)) return 'ECONOMY_UNAVAILABLE';
+  if (Number.isInteger(error?.code)) return `FIRESTORE_${error.code}`;
+  if (error instanceof TypeError && /is not a function/.test(error.message)) {
+    return 'SERVER_FILES_OUTDATED';
+  }
   return 'INTERNAL_ERROR';
 }
 

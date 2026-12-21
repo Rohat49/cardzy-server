@@ -27,6 +27,18 @@ try {
   });
 }
 
+// index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
+const OUTDATED_FILES = [
+  'MINIMUM_MATCH_BALANCE',
+  'canEnterMatch',
+  'coinsForResult',
+  'coinsAfterEmoji',
+  'cachedMatchEconomy',
+].filter((key) => economy[key] === undefined).map((key) => `economy.${key}`);
+if (OUTDATED_FILES.length) {
+  console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
+}
+
 const PORT = process.env.PORT || 8080;
 const HEARTBEAT_INTERVAL_MS = 20000;
 const RECONNECT_GRACE_MS = 15000;
@@ -1408,6 +1420,7 @@ const server = http.createServer((req, res) => {
       revision: (process.env.RENDER_GIT_COMMIT || 'local').slice(0, 7),
       authReady,
       firestoreReady: Boolean(db),
+      outdatedFiles: OUTDATED_FILES,
     }));
     return;
   }

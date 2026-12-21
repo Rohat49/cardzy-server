@@ -9,6 +9,8 @@ const { getAuth } = require('firebase-admin/auth');
 const { randomUUID, createHash, createSign } = require('crypto');
 const intelligence = require('./player_intelligence');
 const economy = require('./economy');
+const { insecureDevAuthAllowed, verifyClientIdentity } = require('./client_auth');
+const { emojiErrorCode } = require('./emoji_errors');
 
 let createBotSystem;
 try {
@@ -1400,7 +1402,13 @@ const server = http.createServer((req, res) => {
 
   if (path === '/' || path === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'cardzy-game-server' }));
+    res.end(JSON.stringify({
+      status: 'ok',
+      service: 'cardzy-game-server',
+      revision: (process.env.RENDER_GIT_COMMIT || 'local').slice(0, 7),
+      authReady,
+      firestoreReady: Boolean(db),
+    }));
     return;
   }
 
@@ -1787,60 +1795,65 @@ async function handleSendEmoji(ws, data) {
   }
 
   player.emojiSendInFlight = true;
+  let remainingCoins;
   try {
-    let remainingCoins;
-
-    if (!db) {
-      const memProfile = memoryUserStore.get(ws.uid) || { coin: 1000 };
-      remainingCoins = economy.coinsAfterEmoji(memProfile.coin);
-      memProfile.coin = remainingCoins;
-      memoryUserStore.set(ws.uid, memProfile);
-    } else {
-      const loaded = await loadPlayerProfile(ws.uid);
-      const playerDocId = loaded.docId;
-      player.docId = playerDocId;
-
-      remainingCoins = await db.runTransaction(async (tx) => {
-        const indexRef = db.collection('_player_index').doc(ws.uid);
-        const indexSnap = await tx.get(indexRef);
-        const resolvedDocId = indexSnap.data()?.playerId || playerDocId;
-        if (typeof resolvedDocId !== 'string' || !resolvedDocId) {
-          throw new Error('PLAYER_PROFILE_NOT_FOUND');
-        }
-
-        const playerRef = db.collection('users').doc(resolvedDocId);
-        const playerSnap = await tx.get(playerRef);
-        const profile = playerSnap.data();
-        if (!playerSnap.exists || (profile?.uid && profile.uid !== ws.uid)) {
-          throw new Error('PLAYER_PROFILE_NOT_FOUND');
-        }
-
-        const nextCoins = economy.coinsAfterEmoji(profile.coin ?? 0);
-        tx.set(playerRef, { uid: ws.uid, coin: nextCoins }, { merge: true });
-        return nextCoins;
-      });
-    }
-
-    safeSend(ws, { type: 'EMOJI_SENT', remainingCoins });
-    broadcastRoomState(room, {
-      kind: 'PLAYER_EMOJI',
-      actorId: ws.id,
-      emoji: data.emoji,
-    });
+    remainingCoins = await chargeForEmoji(ws.uid, player);
   } catch (error) {
-    console.error('[EMOJI_SEND_FAILED]', error);
-    const knownCodes = new Set([
-      'INSUFFICIENT_COINS',
-      'PLAYER_PROFILE_NOT_FOUND',
-      'INVALID_COIN_BALANCE',
-    ]);
-    const code = knownCodes.has(error.message)
-      ? error.message
-      : 'EMOJI_SEND_FAILED';
-    safeSend(ws, { type: 'EMOJI_SEND_FAILED', code });
+    const code = emojiErrorCode(error);
+    const errorId = randomUUID().slice(0, 8);
+    const details = JSON.stringify({
+      errorId,
+      code,
+      roomId: room.roomId,
+      hasBot: Boolean(room.hasBot),
+      firestoreCode: error?.code ?? null,
+      reason: error?.message,
+    });
+    if (code === 'INSUFFICIENT_COINS') {
+      console.warn('[EMOJI_SEND_FAILED]', details);
+    } else {
+      console.error('[EMOJI_SEND_FAILED]', details, error);
+    }
+    safeSend(ws, { type: 'EMOJI_SEND_FAILED', code, errorId });
+    return;
   } finally {
     player.emojiSendInFlight = false;
   }
+
+  safeSend(ws, { type: 'EMOJI_SENT', remainingCoins });
+  // Ödeme sırasında soket yenilenmiş olabilir; oyuncunun güncel kimliğini kullan.
+  const actorId = Object.keys(room.players).find((id) => room.players[id] === player) || ws.id;
+  broadcastRoomState(room, { kind: 'PLAYER_EMOJI', actorId, emoji: data.emoji });
+}
+
+async function chargeForEmoji(uid, player) {
+  if (!db) {
+    const memProfile = memoryUserStore.get(uid) || { coin: 1000 };
+    memProfile.coin = economy.coinsAfterEmoji(memProfile.coin);
+    memoryUserStore.set(uid, memProfile);
+    return memProfile.coin;
+  }
+
+  // docId maç kurulurken yüklendi; profili yeniden yükleyip yazmaya gerek yok.
+  const playerDocId = player.docId || (await loadPlayerProfile(uid)).docId;
+  return db.runTransaction(async (tx) => {
+    const indexSnap = await tx.get(db.collection('_player_index').doc(uid));
+    const resolvedDocId = indexSnap.data()?.playerId || playerDocId;
+    if (typeof resolvedDocId !== 'string' || !resolvedDocId) {
+      throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    }
+
+    const playerRef = db.collection('users').doc(resolvedDocId);
+    const playerSnap = await tx.get(playerRef);
+    const profile = playerSnap.data();
+    if (!playerSnap.exists || (profile?.uid && profile.uid !== uid)) {
+      throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    }
+
+    const nextCoins = economy.coinsAfterEmoji(profile.coin ?? 0);
+    tx.set(playerRef, { uid, coin: nextCoins }, { merge: true });
+    return nextCoins;
+  });
 }
 
 async function finishMatch(room, winnerId, reason) {
@@ -2150,6 +2163,14 @@ async function handleFriendsRematchStart(ws, request) {
   }
 }
 
+const unlockExtraInFlight = new Set();
+
+function friendsLimitReached(raw, nowMs = Date.now()) {
+  if (resolveCooldownUntilMs(raw, nowMs) > nowMs) return true;
+  return raw.friendsMatchesDate === utcDateKey(new Date(nowMs)) &&
+    (Number(raw.friendsMatchesToday) || 0) >= FRIENDS_DAILY_MATCH_LIMIT;
+}
+
 async function handleFriendsUnlockExtra(ws, request) {
   if (!ws.uid) return privateRoomError(ws, 'AUTH_REQUIRED', 'Oturum doğrulanamadı.');
   const seriesId = String(request?.seriesId || '').trim();
@@ -2168,6 +2189,8 @@ async function handleFriendsUnlockExtra(ws, request) {
     return privateRoomError(ws, 'NOT_ROOM_OWNER', `Sadece oda sahibi ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas ile kilidi açabilir.`);
   }
 
+  if (unlockExtraInFlight.has(targetUid)) return;
+  unlockExtraInFlight.add(targetUid);
   try {
     const ownerProfile = await loadPlayerProfile(targetUid);
     let nextDiamonds = Math.max(0, Number(ownerProfile.diamond) || 0);
@@ -2178,6 +2201,7 @@ async function handleFriendsUnlockExtra(ws, request) {
       await db.runTransaction(async (tx) => {
         const ownerSnap = await tx.get(ownerRef);
         const ownerData = ownerSnap.data() || {};
+        if (!friendsLimitReached(ownerData)) throw new Error('UNLOCK_NOT_NEEDED');
         const currentDiamonds = Math.max(0, Number(ownerData.diamond) || 0);
         if (currentDiamonds < FRIENDS_EXTRA_UNLOCK_DIAMONDS) {
           throw new Error('INSUFFICIENT_DIAMONDS');
@@ -2198,6 +2222,7 @@ async function handleFriendsUnlockExtra(ws, request) {
         );
       });
     } else {
+      if (!friendsLimitReached(ownerProfile)) throw new Error('UNLOCK_NOT_NEEDED');
       if ((ownerProfile.diamond || 0) < FRIENDS_EXTRA_UNLOCK_DIAMONDS) {
         throw new Error('INSUFFICIENT_DIAMONDS');
       }
@@ -2220,13 +2245,15 @@ async function handleFriendsUnlockExtra(ws, request) {
       remainingCooldownMs: 0,
     });
   } catch (err) {
-    privateRoomError(
-      ws,
-      err.message === 'INSUFFICIENT_DIAMONDS' ? 'INSUFFICIENT_DIAMONDS' : 'UNLOCK_FAILED',
-      err.message === 'INSUFFICIENT_DIAMONDS'
-        ? `Yetersiz Elmas! 10 hak daha kazanmak için ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas gerekiyor.`
-        : 'Ek hak açılamadı.',
-    );
+    const messages = {
+      INSUFFICIENT_DIAMONDS: `Yetersiz Elmas! 10 hak daha kazanmak için ${FRIENDS_EXTRA_UNLOCK_DIAMONDS} Elmas gerekiyor.`,
+      UNLOCK_NOT_NEEDED: 'Arkadaş maç hakkın zaten var.',
+    };
+    const code = messages[err.message] ? err.message : 'UNLOCK_FAILED';
+    if (code === 'UNLOCK_FAILED') console.error('[UNLOCK_EXTRA_FAILED]', err);
+    privateRoomError(ws, code, messages[err.message] || 'Ek hak açılamadı.');
+  } finally {
+    unlockExtraInFlight.delete(targetUid);
   }
 }
 
@@ -2392,34 +2419,19 @@ const heartbeat = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeat));
 
 async function verifyClientAuth(request) {
-  const fallbackUid = typeof request?.uid === 'string' && request.uid.trim()
-    ? request.uid.trim()
-    : null;
-
-  if (typeof request?.idToken === 'string' && request.idToken.trim()) {
-    if (!authReady || !firebaseAuth) {
-      if (fallbackUid) return fallbackUid;
-      throw new Error('AUTH_UNAVAILABLE');
-    }
-    try {
-      const decoded = await firebaseAuth.verifyIdToken(request.idToken);
-      if (fallbackUid && fallbackUid !== decoded.uid) {
-        throw new Error('UID_MISMATCH');
-      }
-      return decoded.uid;
-    } catch (verifyErr) {
-      if (fallbackUid && verifyErr.message !== 'UID_MISMATCH') {
-        return fallbackUid;
-      }
-      throw verifyErr;
-    }
+  try {
+    return await verifyClientIdentity(request, {
+      firebaseAuth: authReady ? firebaseAuth : null,
+      allowInsecure: insecureDevAuthAllowed(),
+    });
+  } catch (err) {
+    console.warn('[AUTH_REJECTED]', JSON.stringify({
+      code: err.message,
+      requestType: request?.type || null,
+      cause: err.cause?.code || null,
+    }));
+    throw err;
   }
-
-  if (fallbackUid) {
-    return fallbackUid;
-  }
-
-  throw new Error('AUTH_REQUIRED');
 }
 
 function clearPendingDisconnectForUid(uid) {
@@ -2518,6 +2530,7 @@ async function handleSocketAuthentication(ws, request) {
     safeSend(ws, {
       type: 'ERROR',
       code: 'AUTH_REQUIRED',
+      reason: err.message,
       message: `Oyuncu oturumu doğrulanamadı: ${err.message}`,
     });
   }

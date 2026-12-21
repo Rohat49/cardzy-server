@@ -27,6 +27,14 @@ try {
   });
 }
 
+// iOS satın alma doğrulaması; dosya yüklenmemişse yalnızca iOS satın alma kapanır.
+let verifyAppleTransaction = null;
+try {
+  ({ verifyAppleTransaction } = require('./apple_purchase'));
+} catch (err) {
+  console.error(`[!] apple_purchase.js yüklenemedi, iOS satın alma KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -35,6 +43,7 @@ const OUTDATED_FILES = [
   'coinsAfterEmoji',
   'cachedMatchEconomy',
 ].filter((key) => economy[key] === undefined).map((key) => `economy.${key}`);
+if (!verifyAppleTransaction) OUTDATED_FILES.push('apple_purchase.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -66,6 +75,7 @@ const PROFILE_FRAME_IDS = new Set([
 
 // --- MAĞAZA ÜRÜN KATALOĞU VE GOOGLE PLAY AYARLARI ---
 const ANDROID_PACKAGE_NAME = process.env.ANDROID_PACKAGE_NAME || 'com.kodvana.cardzy';
+const IOS_BUNDLE_ID = process.env.IOS_BUNDLE_ID || 'com.kodvana.cardzy';
 
 const STORE_CATALOG = Object.freeze({
   cardzy_gold_360000: { type: 'coin', amount: 360000 },
@@ -286,6 +296,42 @@ async function loadOrCreateFriendsSeries(uidA, uidB, duration = 3, rules = null)
   };
   friendsSeriesSessions.set(pairKey, loaded);
   return loaded;
+}
+
+// Arkadaş skoru yalnızca iki oyuncu birlikte oynamaya devam ederken tutulur.
+// Yeni oda, oyundan çıkış veya yeni 10 hak skoru 0-0'a döndürür.
+async function resetFriendsSeries(pairKey, { ownerUid, guestUid, duration, rules } = {}) {
+  const parts = String(pairKey || '').split('__');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return;
+  const known = friendsSeriesSessions.get(pairKey) || {};
+  const fresh = {
+    ...defaultFriendsSeriesDoc(
+      pairKey, parts[0], parts[1], duration ?? known.duration, rules || known.rules,
+    ),
+    ownerUid: ownerUid || known.ownerUid || null,
+    guestUid: guestUid || known.guestUid || null,
+  };
+  friendsSeriesSessions.set(pairKey, fresh);
+  for (const uid of parts) {
+    if (openSeriesByUid.get(uid) === pairKey) openSeriesByUid.delete(uid);
+  }
+  if (db) {
+    await db.collection('friendsSeries').doc(pairKey).set({ ...fresh, updatedAt: ServerTimestamp() });
+  }
+}
+
+// Maç sonu ekranından çıkan oyuncunun açık skorunu siler.
+async function leaveFriendsSeries(uid) {
+  const pairKey = openSeriesByUid.get(uid);
+  if (!pairKey) return;
+  openSeriesByUid.delete(uid);
+  const activeRoom = rooms.get(pairKey);
+  if (activeRoom && !activeRoom.isFinished) return;
+  try {
+    await resetFriendsSeries(pairKey);
+  } catch (err) {
+    console.warn(`[!] Arkadaş skoru sıfırlanamadı (${pairKey}): ${err.message}`);
+  }
 }
 
 function seriesWinsForUid(seriesObj, uid, ownerUid) {
@@ -1395,8 +1441,18 @@ async function handleVerifyPurchaseHttp(req, res) {
       return;
     }
 
+    // Her satın alma mağazasında doğrulanır; bilinmeyen platform reddedilir.
+    let purchaseKey;
     if (platform === 'android') {
       await verifyAndroidPurchaseWithGoogle(productId, purchaseToken);
+      purchaseKey = createHash('sha256').update(purchaseToken).digest('hex');
+    } else if (platform === 'ios') {
+      if (!verifyAppleTransaction) throw new Error('APPLE_VERIFIER_MISSING');
+      const appleTx = verifyAppleTransaction(purchaseToken, { bundleId: IOS_BUNDLE_ID, productId });
+      // Aynı işlem yeniden imzalanıp gelse de bir kez sayılır.
+      purchaseKey = `apple_${appleTx.transactionId}`;
+    } else {
+      throw new Error('UNSUPPORTED_PLATFORM');
     }
 
     if (!db) {
@@ -1408,8 +1464,7 @@ async function handleVerifyPurchaseHttp(req, res) {
       return;
     }
 
-    const tokenHash = createHash('sha256').update(purchaseToken).digest('hex');
-    const purchaseRef = db.collection('processedPurchases').doc(tokenHash);
+    const purchaseRef = db.collection('processedPurchases').doc(purchaseKey);
     const profile = await loadPlayerProfile(uid);
     const userRef = db.collection('users').doc(profile.docId);
 
@@ -1449,6 +1504,7 @@ async function handleVerifyPurchaseHttp(req, res) {
       sendJson(res, 200, { ok: true, alreadyProcessed: true });
       return;
     }
+    console.warn('[PURCHASE_REJECTED]', JSON.stringify({ code: err.message.slice(0, 80) }));
     sendJson(res, 400, {
       ok: false,
       code: 'VERIFY_FAILED',
@@ -1509,6 +1565,7 @@ const rooms = new Map();
 const privateRooms = new Map();
 const privateInvites = new Map();
 const friendsSeriesSessions = new Map();
+const openSeriesByUid = new Map(); // maç sonu ekranındaki oyuncu -> pairKey
 const memoryFriendRequests = new Map();
 const pendingDisconnectTimers = new Map();
 
@@ -2106,9 +2163,19 @@ async function finishMatch(room, winnerId, reason) {
     if (me.ws) {
       me.ws.roomId = null;
     }
+    if (seriesSession && me.uid) openSeriesByUid.set(me.uid, seriesSession.pairKey);
   }
 
   rooms.delete(room.roomId);
+  // Maçı yarıda bırakan oyundan çıkmış sayılır: skor bir sonrakine taşınmaz.
+  if (seriesSession && isForfeitOrLeave) {
+    try {
+      await resetFriendsSeries(seriesSession.pairKey);
+    } catch (err) {
+      console.warn(`[!] Arkadaş skoru sıfırlanamadı (${seriesSession.pairKey}): ${err.message}`);
+    }
+  }
+
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
 }
 
@@ -2304,6 +2371,15 @@ async function handleFriendsUnlockExtra(ws, request) {
       memoryUserStore.set(targetUid, ownerProfile);
     }
 
+    // Yeni 10 hak yeni bir skor demektir.
+    if (session && seriesId.split('__').includes(ws.uid)) {
+      try {
+        await resetFriendsSeries(seriesId, session);
+      } catch (err) {
+        console.warn(`[!] Arkadaş skoru sıfırlanamadı (${seriesId}): ${err.message}`);
+      }
+    }
+
     safeSend(ws, {
       type: 'friends_series:unlocked',
       seriesId,
@@ -2366,6 +2442,12 @@ wss.on('connection', (ws) => {
 
       case 'private_room:rematch_start':
         handleFriendsRematchStart(ws, data);
+        break;
+
+      case 'private_room:series_leave':
+        if (ws.uid && openSeriesByUid.get(ws.uid) === data.seriesId) {
+          leaveFriendsSeries(ws.uid);
+        }
         break;
 
       case 'private_room:unlock_extra':
@@ -2468,6 +2550,16 @@ wss.on('connection', (ws) => {
     removeFromQueue(ws);
     handlePrivateRoomLeave(ws);
     handleDisconnectInRoom(ws, 'OPPONENT_LEFT', false);
+    const uid = ws.uid;
+    if (uid && openSeriesByUid.has(uid)) {
+      // Kısa bağlantı kopmasında skor korunur; uygulama kapandıysa silinir.
+      setTimeout(() => {
+        const online = [...wss.clients].some(
+          (c) => c.readyState === WebSocket.OPEN && c.uid === uid,
+        );
+        if (!online) leaveFriendsSeries(uid);
+      }, RECONNECT_GRACE_MS);
+    }
   });
 
   ws.on('error', (err) => {
@@ -3622,6 +3714,7 @@ function startPrivateRoom(room) {
     try {
       ownerProfile = await loadPlayerProfile(room.ownerUid);
       guestProfile = await loadPlayerProfile(room.guestUid);
+      await resetFriendsSeries(getFriendsPairKey(room.ownerUid, room.guestUid), room);
     } catch (err) {
       privateRoomError(room.ownerWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
       privateRoomError(room.guestWs, 'PROFILE_LOAD_FAILED', 'Maç başlatılamadı.');
@@ -3642,7 +3735,6 @@ function startPrivateRoom(room) {
     };
     room.status = 'started';
     const pairKey = getFriendsPairKey(room.ownerUid, room.guestUid) || room.roomId;
-    await loadOrCreateFriendsSeries(room.ownerUid, room.guestUid, room.duration, room.rules);
 
     const match = createMatchRoom(p1, p2, {
       roomId: pairKey,

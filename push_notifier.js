@@ -1,0 +1,405 @@
+'use strict';
+
+// ===========================================================================
+// BİLDİRİMLER (Firebase Cloud Messaging)
+// - Oyuncunun seçtiği dilde (push_tokens/{uid}.lang) gönderilir.
+// - Günde en fazla 2 bildirim, aralarında en az 3 saat, oyuncunun yerel
+//   saatiyle 22:00–09:00 arası sessiz.
+// - Tetikleyiciler: lig sıralamasında biri oyuncuyu geçince ve her akşam
+//   (yerel 19:00–20:00) günlük hediye hatırlatması (pazartesi: yeni lig haftası).
+// ===========================================================================
+
+const MAX_PER_DAY = 2;
+const MIN_GAP_MS = 3 * 60 * 60 * 1000;
+const LEAGUE_GAP_MS = 6 * 60 * 60 * 1000;
+const RECENTLY_ACTIVE_MS = 2 * 60 * 60 * 1000;
+const QUIET_START_HOUR = 22;
+const QUIET_END_HOUR = 9;
+const DAILY_HOUR = 19;
+const SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+const SWEEP_BATCH = 200;
+const OVERTAKE_LIMIT = 5;
+
+const INVALID_TOKEN_CODES = new Set([
+  'messaging/registration-token-not-registered',
+  'messaging/invalid-registration-token',
+  'messaging/invalid-argument',
+]);
+
+const MESSAGES = {
+  league_overtaken: {
+    tr: [
+      ['📉 {name} seni geçti!', 'Ligde bir basamak düştün. Hemen bir maç yap, yerini geri al! 🔥'],
+      ['⚔️ Sıralaman tehlikede!', '{name} seni solladı. Rövanş zamanı, kartlarını hazırla! 🃏'],
+      ['👀 {name} tahtına göz dikti!', 'Ligdeki yerin kaydı. Bir galibiyetle zirveye geri dön! 🏆'],
+    ],
+    en: [
+      ['📉 {name} just passed you!', 'You slipped down the league. Play a match and take your spot back! 🔥'],
+      ['⚔️ Your rank is under attack!', '{name} overtook you. Revenge time, get your cards ready! 🃏'],
+      ['👀 {name} is eyeing your throne!', 'Your league spot slipped. One win puts you back on top! 🏆'],
+    ],
+    es: [
+      ['📉 ¡{name} te ha superado!', 'Bajaste en la liga. ¡Juega una partida y recupera tu puesto! 🔥'],
+      ['⚔️ ¡Tu puesto está en peligro!', '{name} te adelantó. ¡Hora de la revancha, prepara tus cartas! 🃏'],
+      ['👀 ¡{name} va a por tu trono!', 'Perdiste tu sitio en la liga. ¡Una victoria y vuelves arriba! 🏆'],
+    ],
+    it: [
+      ['📉 {name} ti ha superato!', 'Sei sceso in classifica. Gioca una partita e riprenditi il posto! 🔥'],
+      ['⚔️ La tua posizione è a rischio!', '{name} ti ha sorpassato. È l\'ora della rivincita, prepara le carte! 🃏'],
+      ['👀 {name} punta al tuo trono!', 'Hai perso terreno in lega. Una vittoria e torni in cima! 🏆'],
+    ],
+    de: [
+      ['📉 {name} hat dich überholt!', 'Du bist in der Liga abgerutscht. Spiel eine Runde und hol dir deinen Platz zurück! 🔥'],
+      ['⚔️ Dein Rang ist in Gefahr!', '{name} ist an dir vorbeigezogen. Zeit für Revanche, Karten bereit! 🃏'],
+      ['👀 {name} will deinen Thron!', 'Dein Ligaplatz ist weg. Ein Sieg bringt dich zurück nach oben! 🏆'],
+    ],
+    fr: [
+      ['📉 {name} t\'a dépassé !', 'Tu as reculé dans la ligue. Joue une partie et reprends ta place ! 🔥'],
+      ['⚔️ Ton classement est menacé !', '{name} t\'a doublé. C\'est l\'heure de la revanche, prépare tes cartes ! 🃏'],
+      ['👀 {name} vise ton trône !', 'Tu as perdu ta place dans la ligue. Une victoire et tu remontes ! 🏆'],
+    ],
+    ar: [
+      ['📉 {name} تجاوزك!', 'تراجعت في الدوري. العب مباراة واستعد مكانك! 🔥'],
+      ['⚔️ ترتيبك في خطر!', '{name} سبقك. حان وقت الثأر، جهّز أوراقك! 🃏'],
+      ['👀 {name} يطمع في عرشك!', 'فقدت مركزك في الدوري. فوز واحد يعيدك إلى القمة! 🏆'],
+    ],
+    hi: [
+      ['📉 {name} आपसे आगे निकल गया!', 'आप लीग में नीचे खिसक गए। एक मैच खेलें और अपनी जगह वापस लें! 🔥'],
+      ['⚔️ आपकी रैंक खतरे में है!', '{name} ने आपको पीछे छोड़ दिया। बदला लेने का समय, कार्ड तैयार करें! 🃏'],
+      ['👀 {name} की नज़र आपके ताज पर है!', 'लीग में आपकी जगह खिसक गई। एक जीत और आप फिर टॉप पर! 🏆'],
+    ],
+    el: [
+      ['📉 Ο/Η {name} σε προσπέρασε!', 'Έπεσες στο πρωτάθλημα. Παίξε ένα παιχνίδι και πάρε πίσω τη θέση σου! 🔥'],
+      ['⚔️ Η κατάταξή σου κινδυνεύει!', 'Ο/Η {name} σε ξεπέρασε. Ώρα για ρεβάνς, ετοίμασε τα φύλλα σου! 🃏'],
+      ['👀 Ο/Η {name} θέλει τον θρόνο σου!', 'Έχασες τη θέση σου. Μία νίκη και επιστρέφεις στην κορυφή! 🏆'],
+    ],
+    pl: [
+      ['📉 {name} cię wyprzedza!', 'Spadasz w lidze. Zagraj mecz i odzyskaj swoje miejsce! 🔥'],
+      ['⚔️ Twoja pozycja jest zagrożona!', '{name} cię wyprzedza. Czas na rewanż, szykuj karty! 🃏'],
+      ['👀 {name} chce twojego tronu!', 'Twoje miejsce w lidze się wymyka. Jedna wygrana i wracasz na szczyt! 🏆'],
+    ],
+    pt: [
+      ['📉 {name} passou você!', 'Você caiu na liga. Jogue uma partida e recupere seu lugar! 🔥'],
+      ['⚔️ Sua posição está em perigo!', '{name} ultrapassou você. Hora da revanche, prepare suas cartas! 🃏'],
+      ['👀 {name} está de olho no seu trono!', 'Você perdeu sua posição na liga. Uma vitória e você volta ao topo! 🏆'],
+    ],
+    ru: [
+      ['📉 {name} обогнал(а) тебя!', 'Ты опустился в лиге. Сыграй матч и верни своё место! 🔥'],
+      ['⚔️ Твоё место под угрозой!', '{name} обошёл(ла) тебя. Время реванша, готовь карты! 🃏'],
+      ['👀 {name} метит на твой трон!', 'Твоя позиция в лиге упала. Одна победа вернёт тебя наверх! 🏆'],
+    ],
+  },
+  daily_gift: {
+    tr: [
+      ['🎁 Hediyelerin seni bekliyor!', 'Günlük sandık ve bedava altınlar hazır. Gel, topla! 💰'],
+      ['💰 Altın yağmuru başladı!', 'Bugünkü ödüllerin hazır. Bir dokunuşla al, masaya otur! 🃏'],
+      ['🃏 Kartlar karıldı, masa hazır!', 'Günlük hediyen seni bekliyor. Kaçırma! 🎁'],
+    ],
+    en: [
+      ['🎁 Your gifts are waiting!', 'Your daily chest and free gold are ready. Come grab them! 💰'],
+      ['💰 It\'s raining gold!', 'Today\'s rewards are ready. Tap to collect and take a seat! 🃏'],
+      ['🃏 Cards shuffled, table ready!', 'Your daily gift is waiting. Don\'t miss it! 🎁'],
+    ],
+    es: [
+      ['🎁 ¡Tus regalos te esperan!', 'Tu cofre diario y el oro gratis están listos. ¡Ven a por ellos! 💰'],
+      ['💰 ¡Lluvia de oro!', 'Las recompensas de hoy están listas. ¡Recógelas y siéntate a jugar! 🃏'],
+      ['🃏 ¡Cartas barajadas, mesa lista!', 'Tu regalo diario te espera. ¡No te lo pierdas! 🎁'],
+    ],
+    it: [
+      ['🎁 I tuoi regali ti aspettano!', 'Il forziere giornaliero e l\'oro gratis sono pronti. Vieni a prenderli! 💰'],
+      ['💰 Pioggia d\'oro!', 'Le ricompense di oggi sono pronte. Riscuotile e siediti al tavolo! 🃏'],
+      ['🃏 Carte mescolate, tavolo pronto!', 'Il tuo regalo giornaliero ti aspetta. Non perderlo! 🎁'],
+    ],
+    de: [
+      ['🎁 Deine Geschenke warten!', 'Deine Tagestruhe und Gratis-Gold sind bereit. Hol sie dir! 💰'],
+      ['💰 Es regnet Gold!', 'Die Belohnungen von heute sind bereit. Abholen und ab an den Tisch! 🃏'],
+      ['🃏 Karten gemischt, Tisch bereit!', 'Dein Tagesgeschenk wartet. Nicht verpassen! 🎁'],
+    ],
+    fr: [
+      ['🎁 Tes cadeaux t\'attendent !', 'Ton coffre quotidien et ton or gratuit sont prêts. Viens les récupérer ! 💰'],
+      ['💰 Pluie d\'or !', 'Les récompenses du jour sont prêtes. Récupère-les et installe-toi ! 🃏'],
+      ['🃏 Cartes mélangées, table prête !', 'Ton cadeau du jour t\'attend. Ne le rate pas ! 🎁'],
+    ],
+    ar: [
+      ['🎁 هداياك بانتظارك!', 'صندوقك اليومي والذهب المجاني جاهزان. تعال واجمعها! 💰'],
+      ['💰 مطر من الذهب!', 'مكافآت اليوم جاهزة. اجمعها واجلس إلى الطاولة! 🃏'],
+      ['🃏 الأوراق مخلوطة والطاولة جاهزة!', 'هديتك اليومية بانتظارك. لا تفوّتها! 🎁'],
+    ],
+    hi: [
+      ['🎁 आपके तोहफ़े इंतज़ार कर रहे हैं!', 'आपका डेली चेस्ट और फ्री गोल्ड तैयार है। आकर ले लीजिए! 💰'],
+      ['💰 सोने की बारिश!', 'आज के इनाम तैयार हैं। लीजिए और टेबल पर बैठिए! 🃏'],
+      ['🃏 कार्ड फेंटे गए, टेबल तैयार!', 'आपका डेली गिफ्ट इंतज़ार कर रहा है। चूकिए मत! 🎁'],
+    ],
+    el: [
+      ['🎁 Τα δώρα σου σε περιμένουν!', 'Το ημερήσιο σεντούκι και το δωρεάν χρυσό είναι έτοιμα. Έλα να τα πάρεις! 💰'],
+      ['💰 Βρέχει χρυσό!', 'Οι σημερινές ανταμοιβές είναι έτοιμες. Πάρ\' τες και κάτσε στο τραπέζι! 🃏'],
+      ['🃏 Τα φύλλα ανακατεύτηκαν!', 'Το ημερήσιο δώρο σου σε περιμένει. Μην το χάσεις! 🎁'],
+    ],
+    pl: [
+      ['🎁 Prezenty na ciebie czekają!', 'Dzienna skrzynia i darmowe złoto są gotowe. Odbierz je! 💰'],
+      ['💰 Deszcz złota!', 'Dzisiejsze nagrody są gotowe. Odbierz i siadaj do stołu! 🃏'],
+      ['🃏 Karty potasowane, stół gotowy!', 'Twój dzienny prezent czeka. Nie przegap! 🎁'],
+    ],
+    pt: [
+      ['🎁 Seus presentes estão esperando!', 'Seu baú diário e o ouro grátis estão prontos. Venha pegar! 💰'],
+      ['💰 Chuva de ouro!', 'As recompensas de hoje estão prontas. Pegue e sente-se à mesa! 🃏'],
+      ['🃏 Cartas embaralhadas, mesa pronta!', 'Seu presente diário está esperando. Não perca! 🎁'],
+    ],
+    ru: [
+      ['🎁 Подарки ждут тебя!', 'Ежедневный сундук и бесплатное золото готовы. Забирай! 💰'],
+      ['💰 Золотой дождь!', 'Сегодняшние награды готовы. Забирай и садись за стол! 🃏'],
+      ['🃏 Карты перетасованы, стол готов!', 'Твой ежедневный подарок ждёт. Не пропусти! 🎁'],
+    ],
+  },
+  league_week: {
+    tr: [
+      ['🏆 Yeni lig haftası başladı!', 'Geçen haftanın sonucunu gör ve bu hafta zirveye ilk sen çık! 🚀'],
+      ['🏆 Lig yeniden başladı!', 'Yeni hafta, yeni şans. Kartlarını hazırla, liderliği kap! 💎'],
+    ],
+    en: [
+      ['🏆 A new league week has begun!', 'See how you finished last week and race to the top first! 🚀'],
+      ['🏆 The league is back on!', 'New week, new chance. Get your cards ready and grab the lead! 💎'],
+    ],
+    es: [
+      ['🏆 ¡Empieza una nueva semana de liga!', 'Mira cómo terminaste la semana pasada y llega primero a la cima! 🚀'],
+      ['🏆 ¡La liga vuelve a empezar!', 'Nueva semana, nueva oportunidad. ¡Prepara tus cartas y toma el liderato! 💎'],
+    ],
+    it: [
+      ['🏆 È iniziata una nuova settimana di lega!', 'Guarda come hai chiuso la scorsa settimana e arriva primo in cima! 🚀'],
+      ['🏆 La lega ricomincia!', 'Nuova settimana, nuova occasione. Prepara le carte e prendi il comando! 💎'],
+    ],
+    de: [
+      ['🏆 Eine neue Ligawoche hat begonnen!', 'Sieh dir dein Ergebnis der letzten Woche an und sei als Erster ganz oben! 🚀'],
+      ['🏆 Die Liga startet neu!', 'Neue Woche, neue Chance. Karten bereit und ab an die Spitze! 💎'],
+    ],
+    fr: [
+      ['🏆 Une nouvelle semaine de ligue commence !', 'Découvre ton résultat de la semaine dernière et grimpe le premier au sommet ! 🚀'],
+      ['🏆 La ligue redémarre !', 'Nouvelle semaine, nouvelle chance. Prépare tes cartes et prends la tête ! 💎'],
+    ],
+    ar: [
+      ['🏆 بدأ أسبوع جديد في الدوري!', 'شاهد نتيجتك في الأسبوع الماضي وكن أول من يصل إلى القمة! 🚀'],
+      ['🏆 الدوري يبدأ من جديد!', 'أسبوع جديد وفرصة جديدة. جهّز أوراقك وانتزع الصدارة! 💎'],
+    ],
+    hi: [
+      ['🏆 नया लीग हफ़्ता शुरू हो गया!', 'पिछले हफ़्ते का नतीजा देखें और सबसे पहले टॉप पर पहुँचें! 🚀'],
+      ['🏆 लीग फिर से शुरू!', 'नया हफ़्ता, नया मौका। कार्ड तैयार करें और बढ़त बनाएँ! 💎'],
+    ],
+    el: [
+      ['🏆 Ξεκίνησε νέα εβδομάδα πρωταθλήματος!', 'Δες πώς τερμάτισες την προηγούμενη εβδομάδα και φτάσε πρώτος στην κορυφή! 🚀'],
+      ['🏆 Το πρωτάθλημα ξεκινά ξανά!', 'Νέα εβδομάδα, νέα ευκαιρία. Ετοίμασε τα φύλλα σου και πάρε την πρωτιά! 💎'],
+    ],
+    pl: [
+      ['🏆 Ruszył nowy tydzień ligi!', 'Zobacz wynik z zeszłego tygodnia i bądź pierwszy na szczycie! 🚀'],
+      ['🏆 Liga startuje od nowa!', 'Nowy tydzień, nowa szansa. Szykuj karty i obejmij prowadzenie! 💎'],
+    ],
+    pt: [
+      ['🏆 Começou uma nova semana de liga!', 'Veja como você terminou a semana passada e chegue primeiro ao topo! 🚀'],
+      ['🏆 A liga recomeçou!', 'Nova semana, nova chance. Prepare suas cartas e assuma a liderança! 💎'],
+    ],
+    ru: [
+      ['🏆 Началась новая неделя лиги!', 'Посмотри итоги прошлой недели и первым поднимись на вершину! 🚀'],
+      ['🏆 Лига стартует заново!', 'Новая неделя, новый шанс. Готовь карты и выходи в лидеры! 💎'],
+    ],
+  },
+};
+
+function toMillis(value) {
+  if (!value) return 0;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  return Number(value) || 0;
+}
+
+function clampTz(tzOffsetMin) {
+  const tz = Math.round(Number(tzOffsetMin) || 0);
+  return Math.max(-840, Math.min(840, tz));
+}
+
+function localParts(nowMs, tzOffsetMin) {
+  const d = new Date(nowMs + clampTz(tzOffsetMin) * 60000);
+  return {
+    dayKey: d.toISOString().slice(0, 10),
+    hour: d.getUTCHours(),
+    weekday: d.getUTCDay(), // 0 = pazar, 1 = pazartesi
+  };
+}
+
+function isQuietHour(hour) {
+  return hour >= QUIET_START_HOUR || hour < QUIET_END_HOUR;
+}
+
+function canSend(state = {}, nowMs = Date.now(), kind = 'daily_gift') {
+  if (!state.token) return { ok: false, reason: 'no_token' };
+  const { dayKey, hour } = localParts(nowMs, state.tzOffsetMin);
+  if (isQuietHour(hour)) return { ok: false, reason: 'quiet_hours' };
+  const sentToday = state.sentDay === dayKey ? Number(state.sentCount) || 0 : 0;
+  if (sentToday >= MAX_PER_DAY) return { ok: false, reason: 'daily_limit' };
+  if (nowMs - toMillis(state.lastSentAt) < MIN_GAP_MS) {
+    return { ok: false, reason: 'min_gap' };
+  }
+  if (kind === 'league_overtaken' && nowMs - toMillis(state.lastLeagueAt) < LEAGUE_GAP_MS) {
+    return { ok: false, reason: 'league_gap' };
+  }
+  return { ok: true, reason: 'ok', dayKey, sentToday };
+}
+
+function hashString(text) {
+  let h = 0;
+  for (const ch of String(text)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return h;
+}
+
+/** Bir sonraki yerel 19:xx anı (dakika oyuncuya göre sabit, 0–59). */
+function nextDailyAtMs(nowMs, tzOffsetMin, uid = '') {
+  const tzMs = clampTz(tzOffsetMin) * 60000;
+  const local = new Date(nowMs + tzMs);
+  const minute = hashString(uid) % 60;
+  let target = Date.UTC(
+    local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(),
+    DAILY_HOUR, minute, 0,
+  ) - tzMs;
+  if (target <= nowMs + 60 * 60 * 1000) target += 24 * 60 * 60 * 1000;
+  return target;
+}
+
+function buildMessage(kind, lang, vars = {}, seed = Date.now()) {
+  const byLang = MESSAGES[kind];
+  if (!byLang) return null;
+  const variants = byLang[lang] || byLang.en;
+  const [title, body] = variants[Math.abs(Math.floor(seed)) % variants.length];
+  const name = String(vars.name || '').slice(0, 16) || 'Cardzy';
+  const fill = (text) => text.replace(/\{name\}/g, name);
+  return { title: fill(title), body: fill(body) };
+}
+
+function createPushNotifier({
+  getDb,
+  getMessaging,
+  isOnline = () => false,
+  Timestamp,
+  FieldValue,
+  logger = console,
+}) {
+  let sweepRunning = false;
+  let timer = null;
+
+  async function sendToUid(uid, kind, vars = {}, nowMs = Date.now()) {
+    const db = getDb();
+    const messaging = getMessaging();
+    if (!db || !messaging || !uid) return { sent: false, reason: 'unavailable' };
+    const ref = db.collection('push_tokens').doc(uid);
+
+    const reserved = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return { ok: false, reason: 'no_doc' };
+      const data = snap.data() || {};
+      const decision = canSend(data, nowMs, kind);
+      if (!decision.ok) return decision;
+      const updates = {
+        sentDay: decision.dayKey,
+        sentCount: decision.sentToday + 1,
+        lastSentAt: Timestamp.fromMillis(nowMs),
+        lastKind: kind,
+      };
+      if (kind === 'league_overtaken') updates.lastLeagueAt = Timestamp.fromMillis(nowMs);
+      tx.update(ref, updates);
+      return { ok: true, token: data.token, lang: data.lang };
+    });
+    if (!reserved.ok) return { sent: false, reason: reserved.reason };
+
+    const message = buildMessage(kind, reserved.lang, vars, nowMs / 1000 + hashString(uid));
+    try {
+      await messaging.send({
+        token: reserved.token,
+        notification: message,
+        data: { kind },
+        android: { priority: 'high', notification: { sound: 'default' } },
+        apns: { payload: { aps: { sound: 'default' } } },
+      });
+      return { sent: true, reason: 'sent' };
+    } catch (err) {
+      if (INVALID_TOKEN_CODES.has(err?.code || err?.errorInfo?.code)) {
+        await ref.update({ token: FieldValue.delete() }).catch(() => {});
+      }
+      logger.warn(`[🔔 PUSH] Gönderilemedi (${uid}, ${kind}): ${err.message}`);
+      return { sent: false, reason: 'send_failed' };
+    }
+  }
+
+  /** moves: [{ uid, name, tier, beforeScore, afterScore }] */
+  async function notifyLeagueOvertakes(moves = []) {
+    const db = getDb();
+    if (!db) return;
+    for (const move of moves) {
+      const before = Number(move?.beforeScore);
+      const after = Number(move?.afterScore);
+      if (!move?.uid || !move.tier || !(after > before)) continue;
+      try {
+        const snap = await db.collection('users')
+          .where('leagueTier', '==', move.tier)
+          .where('leagueScore', '>=', before)
+          .where('leagueScore', '<', after)
+          .limit(OVERTAKE_LIMIT)
+          .get();
+        for (const doc of snap.docs) {
+          const otherUid = doc.data()?.uid;
+          if (!otherUid || otherUid === move.uid || isOnline(otherUid)) continue;
+          await sendToUid(otherUid, 'league_overtaken', { name: move.name });
+        }
+      } catch (err) {
+        logger.warn(`[🔔 PUSH] Lig bildirimi atlandı: ${err.message}`);
+      }
+    }
+  }
+
+  async function runDailySweep(nowMs = Date.now()) {
+    const db = getDb();
+    if (!db || sweepRunning) return;
+    sweepRunning = true;
+    try {
+      const snap = await db.collection('push_tokens')
+        .where('nextDailyAt', '<=', Timestamp.fromMillis(nowMs))
+        .limit(SWEEP_BATCH)
+        .get();
+      for (const doc of snap.docs) {
+        const data = doc.data() || {};
+        const uid = doc.id;
+        const next = nextDailyAtMs(nowMs, data.tzOffsetMin, uid);
+        await doc.ref.update({
+          nextDailyAt: Timestamp.fromMillis(next),
+          dailyScheduled: true,
+        });
+        // İlk kayıtta yalnızca akşam saati planlanır.
+        if (!data.dailyScheduled || !data.token) continue;
+        if (nowMs - toMillis(data.updatedAt) < RECENTLY_ACTIVE_MS) continue;
+        if (isOnline(uid)) continue;
+        const { weekday } = localParts(nowMs, data.tzOffsetMin);
+        await sendToUid(uid, weekday === 1 ? 'league_week' : 'daily_gift', {}, nowMs);
+      }
+    } catch (err) {
+      logger.warn(`[🔔 PUSH] Günlük tarama hatası: ${err.message}`);
+    } finally {
+      sweepRunning = false;
+    }
+  }
+
+  function start() {
+    if (timer) return;
+    setTimeout(() => runDailySweep().catch(() => {}), 60 * 1000).unref?.();
+    timer = setInterval(() => runDailySweep().catch(() => {}), SWEEP_INTERVAL_MS);
+    timer.unref?.();
+  }
+
+  return { sendToUid, notifyLeagueOvertakes, runDailySweep, start };
+}
+
+module.exports = {
+  MAX_PER_DAY,
+  MESSAGES,
+  buildMessage,
+  canSend,
+  createPushNotifier,
+  isQuietHour,
+  localParts,
+  nextDailyAtMs,
+};

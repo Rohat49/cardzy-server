@@ -35,6 +35,16 @@ try {
   console.error(`[!] apple_purchase.js yüklenemedi, iOS satın alma KAPALI: ${err.message}`);
 }
 
+// Bildirimler; dosya yüklenmemişse yalnızca bildirimler kapanır.
+let createPushNotifier = null;
+let getMessaging = null;
+try {
+  ({ createPushNotifier } = require('./push_notifier'));
+  ({ getMessaging } = require('firebase-admin/messaging'));
+} catch (err) {
+  console.error(`[!] push_notifier.js yüklenemedi, bildirimler KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -44,6 +54,7 @@ const OUTDATED_FILES = [
   'cachedMatchEconomy',
 ].filter((key) => economy[key] === undefined).map((key) => `economy.${key}`);
 if (!verifyAppleTransaction) OUTDATED_FILES.push('apple_purchase.js');
+if (!createPushNotifier) OUTDATED_FILES.push('push_notifier.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -666,7 +677,9 @@ async function settleMatch(room, winnerId, reason) {
   }
 
   const ledgerRef = db.collection('matchResults').doc(room.roomId);
-  return db.runTransaction(async (tx) => {
+  let leagueMoves = [];
+  const settled = await db.runTransaction(async (tx) => {
+    leagueMoves = [];
     const ledger = await tx.get(ledgerRef);
     const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
     if (ledger.exists && cachedEconomy) return cachedEconomy;
@@ -727,6 +740,13 @@ async function settleMatch(room, winnerId, reason) {
         );
       }
       tx.set(refs[i], payload, { merge: true });
+      leagueMoves.push({
+        uid: player.uid,
+        name: player.name,
+        tier: payload.leagueTier,
+        beforeScore,
+        afterScore: nextScore,
+      });
       const adDecision = intelligence.canShowInterstitial({
         ...data,
         consecutiveLosses: stats.consecutiveLosses,
@@ -773,6 +793,8 @@ async function settleMatch(room, winnerId, reason) {
     });
     return byUid;
   });
+  notifyLeagueMoves(leagueMoves);
+  return settled;
 }
 
 async function settleBotMatch(room, winnerId, reason) {
@@ -815,7 +837,9 @@ async function settleBotMatch(room, winnerId, reason) {
   }
 
   const ledgerRef = db.collection('matchResults').doc(room.roomId);
+  let leagueMoves = [];
   const result = await db.runTransaction(async (tx) => {
+    leagueMoves = [];
     const ledger = await tx.get(ledgerRef);
     const cachedEconomy = economy.cachedMatchEconomy(ledger.data());
     if (ledger.exists && cachedEconomy) return cachedEconomy;
@@ -866,6 +890,13 @@ async function settleBotMatch(room, winnerId, reason) {
       );
     }
     tx.set(ref, payload, { merge: true });
+    leagueMoves.push({
+      uid: humanUid,
+      name: human.player.name,
+      tier: payload.leagueTier,
+      beforeScore,
+      afterScore: nextScore,
+    });
 
     const adDecision = intelligence.canShowInterstitial({
       ...data,
@@ -913,6 +944,7 @@ async function settleBotMatch(room, winnerId, reason) {
     return byUid;
   });
 
+  notifyLeagueMoves(leagueMoves);
   botSystem.recordMatchResult(bot.player, botResult).catch((err) => {
     console.warn(`[🤖 BOT] Sonuç kaydedilemedi: ${err.message}`);
   });
@@ -1574,6 +1606,41 @@ const pendingDisconnectTimers = new Map();
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
 });
+
+// --- BİLDİRİMLER ---
+function isUidOnline(uid) {
+  for (const client of wss.clients) {
+    if (client.uid === uid && client.readyState === WebSocket.OPEN) return true;
+  }
+  return false;
+}
+
+const pushNotifier = createPushNotifier && getMessaging
+  ? createPushNotifier({
+      getDb: () => db,
+      getMessaging: () => {
+        try {
+          return db ? getMessaging() : null;
+        } catch (_) {
+          return null;
+        }
+      },
+      isOnline: isUidOnline,
+      Timestamp: { fromMillis: TimestampFromMillis },
+      FieldValue: FieldValue || admin.firestore.FieldValue,
+    })
+  : null;
+if (pushNotifier) {
+  pushNotifier.start();
+  console.log('🔔 Bildirim sistemi aktif');
+}
+
+function notifyLeagueMoves(moves) {
+  if (!pushNotifier || !Array.isArray(moves) || moves.length === 0) return;
+  pushNotifier.notifyLeagueOvertakes(moves).catch((err) => {
+    console.warn(`[🔔 PUSH] Lig bildirimi hatası: ${err.message}`);
+  });
+}
 
 const botSystem = createBotSystem({
   getDb: () => db,

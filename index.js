@@ -378,7 +378,9 @@ async function computePlayerRankInTier(uid, tier, myScore) {
   try {
     const snap = await db.collection('users')
       .where('leagueTier', '==', tier)
-      .limit(100)
+      // Ligdeki herkes sıralanır; yalnızca puan için gereken alanlar okunur.
+      .select('uid', 'leagueScore', 'coin', 'totalMatches', 'totalWins', 'winStreak',
+        'consecutiveWins', 'playerSkillRating', 'gamesAbandoned')
       .get();
     const list = [];
     for (const doc of snap.docs) {

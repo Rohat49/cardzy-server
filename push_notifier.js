@@ -20,6 +20,17 @@ const SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 const SWEEP_BATCH = 200;
 const OVERTAKE_LIMIT = 5;
 
+// Süreli kampanyalar: kart setini almamış oyunculara, belirtilen günlerin
+// akşamında günlük hatırlatma yerine gönderilir (yerel tarihe göre).
+const CAMPAIGNS = [
+  {
+    kind: 'winter_cards',
+    skinId: 'winter',
+    untilDayKey: '2027-02-28',
+    weekdays: [3, 6], // çarşamba, cumartesi
+  },
+];
+
 const INVALID_TOKEN_CODES = new Set([
   'messaging/registration-token-not-registered',
   'messaging/invalid-registration-token',
@@ -151,6 +162,56 @@ const MESSAGES = {
       ['🃏 Карты перетасованы, стол готов!', 'Твой ежедневный подарок ждёт. Не пропусти! 🎁'],
     ],
   },
+  winter_cards: {
+    tr: [
+      ['❄️ Kış kartları seni bekliyor!', 'Karlı kış setiyle masada parla. Kampanya sadece Şubat sonuna kadar! 🃏'],
+      ['⛄ Kış seti kaçmadan al!', 'Tüm kartların kışa bürünsün. Şubat bitince bu set gidiyor! ❄️'],
+    ],
+    en: [
+      ['❄️ Winter cards are waiting for you!', 'Shine at the table with the snowy winter set. Only until the end of February! 🃏'],
+      ['⛄ Grab the winter set before it melts!', 'Turn all your cards wintry. This set leaves when February ends! ❄️'],
+    ],
+    es: [
+      ['❄️ ¡Las cartas de invierno te esperan!', 'Brilla en la mesa con el set nevado de invierno. ¡Solo hasta finales de febrero! 🃏'],
+      ['⛄ ¡Consigue el set de invierno antes de que se derrita!', 'Viste todas tus cartas de invierno. ¡Este set se va cuando acabe febrero! ❄️'],
+    ],
+    it: [
+      ['❄️ Le carte invernali ti aspettano!', 'Brilla al tavolo con il set innevato. Solo fino alla fine di febbraio! 🃏'],
+      ['⛄ Prendi il set invernale prima che si sciolga!', 'Vesti tutte le tue carte d\'inverno. Il set se ne va a fine febbraio! ❄️'],
+    ],
+    de: [
+      ['❄️ Die Winterkarten warten auf dich!', 'Glänze am Tisch mit dem verschneiten Winterset. Nur bis Ende Februar! 🃏'],
+      ['⛄ Hol dir das Winterset, bevor es schmilzt!', 'Mach alle deine Karten winterlich. Ende Februar ist das Set weg! ❄️'],
+    ],
+    fr: [
+      ['❄️ Les cartes d\'hiver t\'attendent !', 'Brille à la table avec le set enneigé. Seulement jusqu\'à fin février ! 🃏'],
+      ['⛄ Prends le set d\'hiver avant qu\'il fonde !', 'Habille toutes tes cartes aux couleurs de l\'hiver. Le set part fin février ! ❄️'],
+    ],
+    ar: [
+      ['❄️ أوراق الشتاء بانتظارك!', 'تألق على الطاولة بمجموعة الشتاء الثلجية. العرض حتى نهاية فبراير فقط! 🃏'],
+      ['⛄ احصل على مجموعة الشتاء قبل أن تذوب!', 'اجعل كل أوراقك شتوية. المجموعة تختفي بنهاية فبراير! ❄️'],
+    ],
+    hi: [
+      ['❄️ विंटर कार्ड आपका इंतज़ार कर रहे हैं!', 'बर्फ़ीले विंटर सेट के साथ टेबल पर चमकें। सिर्फ़ फ़रवरी के अंत तक! 🃏'],
+      ['⛄ पिघलने से पहले विंटर सेट ले लें!', 'अपने सारे कार्ड सर्दियों के रंग में रंगें। फ़रवरी खत्म होते ही यह सेट चला जाएगा! ❄️'],
+    ],
+    el: [
+      ['❄️ Τα χειμωνιάτικα φύλλα σε περιμένουν!', 'Λάμψε στο τραπέζι με το χιονισμένο σετ. Μόνο μέχρι το τέλος Φεβρουαρίου! 🃏'],
+      ['⛄ Πάρε το χειμωνιάτικο σετ πριν λιώσει!', 'Ντύσε όλα σου τα φύλλα χειμωνιάτικα. Το σετ φεύγει στο τέλος Φεβρουαρίου! ❄️'],
+    ],
+    pl: [
+      ['❄️ Zimowe karty czekają na ciebie!', 'Zabłyśnij przy stole ze śnieżnym zestawem. Tylko do końca lutego! 🃏'],
+      ['⛄ Zgarnij zimowy zestaw, zanim się roztopi!', 'Ubierz wszystkie karty w zimowe barwy. Zestaw znika z końcem lutego! ❄️'],
+    ],
+    pt: [
+      ['❄️ As cartas de inverno estão esperando por você!', 'Brilhe na mesa com o set nevado de inverno. Só até o fim de fevereiro! 🃏'],
+      ['⛄ Pegue o set de inverno antes que derreta!', 'Deixe todas as suas cartas com cara de inverno. O set vai embora no fim de fevereiro! ❄️'],
+    ],
+    ru: [
+      ['❄️ Зимние карты ждут тебя!', 'Сияй за столом со снежным зимним набором. Только до конца февраля! 🃏'],
+      ['⛄ Забери зимний набор, пока он не растаял!', 'Одень все свои карты в зимний наряд. В конце февраля набор уйдёт! ❄️'],
+    ],
+  },
   league_week: {
     tr: [
       ['🏆 Yeni lig haftası başladı!', 'Geçen haftanın sonucunu gör ve bu hafta zirveye ilk sen çık! 🚀'],
@@ -272,16 +333,41 @@ function buildMessage(kind, lang, vars = {}, seed = Date.now()) {
   return { title: fill(title), body: fill(body) };
 }
 
+/** O gün için geçerli kampanya (yoksa null). */
+function activeCampaign(dayKey, weekday, campaigns = CAMPAIGNS) {
+  return campaigns.find(
+    (c) => dayKey <= c.untilDayKey && c.weekdays.includes(weekday),
+  ) || null;
+}
+
 function createPushNotifier({
   getDb,
   getMessaging,
   isOnline = () => false,
+  ownsCardSkin = null,
   Timestamp,
   FieldValue,
   logger = console,
 }) {
   let sweepRunning = false;
   let timer = null;
+
+  // Oyuncu kart setine sahip mi? (Bilinmiyorsa true: kampanya gönderilmez.)
+  async function playerOwnsCardSkin(uid, skinId) {
+    if (ownsCardSkin) return ownsCardSkin(uid, skinId);
+    const db = getDb();
+    if (!db) return true;
+    try {
+      const index = await db.collection('_player_index').doc(uid).get();
+      const playerId = index.data()?.playerId;
+      if (!playerId) return true;
+      const user = await db.collection('users').doc(playerId).get();
+      const owned = user.data()?.purchasedCardSkins;
+      return Array.isArray(owned) && owned.includes(skinId);
+    } catch (_) {
+      return true;
+    }
+  }
 
   async function sendToUid(uid, kind, vars = {}, nowMs = Date.now()) {
     const db = getDb();
@@ -373,8 +459,13 @@ function createPushNotifier({
         if (!data.dailyScheduled || !data.token) continue;
         if (nowMs - toMillis(data.updatedAt) < RECENTLY_ACTIVE_MS) continue;
         if (isOnline(uid)) continue;
-        const { weekday } = localParts(nowMs, data.tzOffsetMin);
-        await sendToUid(uid, weekday === 1 ? 'league_week' : 'daily_gift', {}, nowMs);
+        const { dayKey, weekday } = localParts(nowMs, data.tzOffsetMin);
+        let kind = weekday === 1 ? 'league_week' : 'daily_gift';
+        const campaign = activeCampaign(dayKey, weekday);
+        if (campaign && !(await playerOwnsCardSkin(uid, campaign.skinId))) {
+          kind = campaign.kind;
+        }
+        await sendToUid(uid, kind, {}, nowMs);
       }
     } catch (err) {
       logger.warn(`[🔔 PUSH] Günlük tarama hatası: ${err.message}`);
@@ -394,6 +485,8 @@ function createPushNotifier({
 }
 
 module.exports = {
+  CAMPAIGNS,
+  activeCampaign,
   MAX_PER_DAY,
   MESSAGES,
   buildMessage,

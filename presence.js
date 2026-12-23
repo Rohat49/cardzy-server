@@ -249,6 +249,7 @@ function createPresence({
       friendsCache.delete(uid);
     },
     isOnline: (uid) => online.has(uid),
+    onlineCount: () => online.size,
   };
 }
 

@@ -262,6 +262,56 @@ const MESSAGES = {
       ['🤝 Приглашение сработало!', '{name} сыграл первый матч, +1000 золота тебе. Вперёд! 🃏'],
     ],
   },
+  partner_online: {
+    tr: [
+      ['🟢 {name} şu an oyunda!', 'Sık oynadığın rakibin çevrimiçi. Rövanş zamanı mı? 🃏'],
+      ['🔥 {name} masaya oturdu!', 'Beraber çok oynadınız, şimdi tam sırası. Hemen gel! ⚔️'],
+    ],
+    en: [
+      ['🟢 {name} is online now!', 'Your frequent rival just came online. Time for a rematch? 🃏'],
+      ['🔥 {name} took a seat!', 'You two play a lot together. Jump in now! ⚔️'],
+    ],
+    es: [
+      ['🟢 ¡{name} está en línea!', 'Tu rival habitual acaba de conectarse. ¿Revancha? 🃏'],
+      ['🔥 ¡{name} se sentó a la mesa!', 'Jugáis mucho juntos. ¡Entra ya! ⚔️'],
+    ],
+    it: [
+      ['🟢 {name} è online!', 'Il tuo rivale abituale è appena entrato. Rivincita? 🃏'],
+      ['🔥 {name} si è seduto al tavolo!', 'Giocate spesso insieme. Entra subito! ⚔️'],
+    ],
+    de: [
+      ['🟢 {name} ist jetzt online!', 'Dein häufiger Gegner ist gerade da. Zeit für eine Revanche? 🃏'],
+      ['🔥 {name} sitzt am Tisch!', 'Ihr spielt oft zusammen. Komm jetzt rein! ⚔️'],
+    ],
+    fr: [
+      ['🟢 {name} est en ligne !', 'Ton rival habituel vient de se connecter. Une revanche ? 🃏'],
+      ['🔥 {name} est à table !', 'Vous jouez souvent ensemble. Viens vite ! ⚔️'],
+    ],
+    ar: [
+      ['🟢 {name} متصل الآن!', 'منافسك المعتاد دخل اللعبة. وقت الثأر؟ 🃏'],
+      ['🔥 {name} جلس على الطاولة!', 'تلعبان معًا كثيرًا. ادخل الآن! ⚔️'],
+    ],
+    hi: [
+      ['🟢 {name} अभी ऑनलाइन है!', 'आपका अक्सर वाला प्रतिद्वंद्वी आ गया। बदला लेने का समय? 🃏'],
+      ['🔥 {name} टेबल पर आ गया!', 'आप दोनों साथ बहुत खेलते हैं। अभी आइए! ⚔️'],
+    ],
+    el: [
+      ['🟢 Ο/Η {name} είναι online!', 'Ο συχνός αντίπαλός σου μόλις μπήκε. Ώρα για ρεβάνς; 🃏'],
+      ['🔥 Ο/Η {name} κάθισε στο τραπέζι!', 'Παίζετε συχνά μαζί. Μπες τώρα! ⚔️'],
+    ],
+    pl: [
+      ['🟢 {name} jest online!', 'Twój częsty rywal właśnie wszedł. Czas na rewanż? 🃏'],
+      ['🔥 {name} siadł do stołu!', 'Często gracie razem. Wskakuj teraz! ⚔️'],
+    ],
+    pt: [
+      ['🟢 {name} está online!', 'O teu rival habitual acabou de entrar. Desforra? 🃏'],
+      ['🔥 {name} sentou-se à mesa!', 'Jogam muito juntos. Entra já! ⚔️'],
+    ],
+    ru: [
+      ['🟢 {name} сейчас в игре!', 'Твой частый соперник онлайн. Время реванша? 🃏'],
+      ['🔥 {name} сел за стол!', 'Вы часто играете вместе. Заходи сейчас! ⚔️'],
+    ],
+  },
   league_week: {
     tr: [
       ['🏆 Yeni lig haftası başladı!', 'Geçen haftanın sonucunu gör ve bu hafta zirveye ilk sen çık! 🚀'],

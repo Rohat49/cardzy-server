@@ -53,6 +53,14 @@ try {
   console.error(`[!] referral.js yüklenemedi, davet sistemi KAPALI: ${err.message}`);
 }
 
+// Çevrimiçi durumu + sık oynanan oyuncu bildirimi; dosya yoksa yalnızca bu kapanır.
+let presenceModule = null;
+try {
+  presenceModule = require('./presence');
+} catch (err) {
+  console.error(`[!] presence.js yüklenemedi, çevrimiçi durumu KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -64,6 +72,7 @@ const OUTDATED_FILES = [
 if (!verifyAppleTransaction) OUTDATED_FILES.push('apple_purchase.js');
 if (!createPushNotifier) OUTDATED_FILES.push('push_notifier.js');
 if (!referralModule) OUTDATED_FILES.push('referral.js');
+if (!presenceModule) OUTDATED_FILES.push('presence.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -803,6 +812,13 @@ async function settleMatch(room, winnerId, reason) {
     return byUid;
   });
   notifyLeagueMoves(leagueMoves);
+  if (presence) {
+    presence.recordMatch(Object.values(room.players).map((p) => ({
+      uid: p.uid,
+      name: p.name,
+      isBot: p.isBot,
+    }))).catch((err) => console.warn(`[🟢 PRESENCE] Maç ortağı kaydedilemedi: ${err.message}`));
+  }
   return settled;
 }
 
@@ -1666,6 +1682,22 @@ const referralService = referralModule
       },
     })
   : null;
+
+const presence = presenceModule
+  ? presenceModule.createPresence({
+      getDb: () => db,
+      listClients: () => [...wss.clients].filter((c) => c.readyState === WebSocket.OPEN),
+      notifyUid: (uid, payload) => notifyUid(uid, payload),
+      isPlaying: (uid) => uidIsAlreadyPlaying(uid),
+      sendPush: pushNotifier
+        ? (uid, kind, vars) => pushNotifier.sendToUid(uid, kind, vars)
+        : null,
+    })
+  : null;
+if (presence) {
+  presence.start();
+  console.log('🟢 Çevrimiçi durumu aktif');
+}
 
 async function handleReferralHttp(req, res, path) {
   let uid;
@@ -2657,6 +2689,20 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      // Uygulama arka plana geçti / geri geldi; arkadaşlara çevrimiçi durumu.
+      case 'presence:away':
+        ws.presenceAway = true;
+        break;
+      case 'presence:back':
+        ws.presenceAway = false;
+        break;
+      case 'presence:query':
+        if (ws.uid && presence) {
+          ws.presenceAway = false;
+          presence.sendListTo(ws.uid).catch(() => {});
+        }
+        break;
+
       case 'GET_PLAYER_PROFILE': {
         if (!ws.uid) {
           safeSend(ws, { type: 'ERROR', code: 'AUTH_REQUIRED' });
@@ -3277,6 +3323,10 @@ async function handleFriendRequestAccept(ws, request) {
       memoryFriendRequests.set(requestId, { ...requestData, status: 'accepted' });
     }
 
+    if (presence) {
+      presence.invalidateFriends(ws.uid);
+      presence.invalidateFriends(sender.uid);
+    }
     const accepted = { type: 'friend_request:accepted', username: sender.username };
     safeSend(ws, accepted);
     notifyUid(sender.uid, {

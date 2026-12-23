@@ -2704,7 +2704,8 @@ wss.on('connection', (ws) => {
         break;
       // Ana ekrandaki "X oyuncu çevrimiçi" rozeti (gerçek oyuncular, bot yok).
       case 'presence:count':
-        if (presence) {
+        // Eski presence.js yüklüyse çökmek yerine sessizce geçer.
+        if (presence && typeof presence.onlineCount === 'function') {
           safeSend(ws, { type: 'presence:count', count: presence.onlineCount() });
         }
         break;

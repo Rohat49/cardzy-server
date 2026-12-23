@@ -2171,6 +2171,43 @@ async function chargeForEmoji(uid, player) {
   });
 }
 
+const LEAVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const FREQUENT_LEAVES_24H = 3;
+
+/** Maçtan ayrılmayı kaydeder; son 24 saatteki ayrılma sayısını döndürür. */
+async function recordMatchLeave(player) {
+  const fallback = { leaves24h: 1, frequent: false };
+  if (!player || player.isBot || !db || !player.docId) return fallback;
+  try {
+    const now = Date.now();
+    const ref = db.collection('users').doc(player.docId);
+    const snap = await ref.get();
+    const prev = Array.isArray(snap.data()?.recentLeaves) ? snap.data().recentLeaves : [];
+    const recent = [
+      ...prev.filter((t) => typeof t === 'number' && now - t < 7 * LEAVE_WINDOW_MS),
+      now,
+    ].slice(-20);
+    const leaves24h = recent.filter((t) => now - t < LEAVE_WINDOW_MS).length;
+    const frequent = leaves24h >= FREQUENT_LEAVES_24H;
+    await ref.set(
+      {
+        recentLeaves: recent,
+        leaveCount: (FieldValue || admin.firestore.FieldValue).increment(1),
+        frequentLeaver: frequent,
+        lastLeaveAt: ServerTimestamp(),
+      },
+      { merge: true },
+    );
+    if (frequent) {
+      console.warn(`[🚪 AYRILAN] ${player.name || player.uid} son 24 saatte ${leaves24h} kez maçtan ayrıldı`);
+    }
+    return { leaves24h, frequent };
+  } catch (err) {
+    console.warn(`[!] Ayrılma kaydedilemedi (${player.uid}): ${err.message}`);
+    return fallback;
+  }
+}
+
 async function finishMatch(room, winnerId, reason) {
   if (!room || room.isFinished) return;
   room.isFinished = true;
@@ -2224,7 +2261,9 @@ async function finishMatch(room, winnerId, reason) {
     let draws = Number(currentSeries.draws) || 0;
     let totalPlayed = Number(currentSeries.totalPlayed) || 0;
 
-    if (!isForfeitOrLeave) {
+    // Ayrılan (buton, oyunu kapatma ya da bağlantı kopması) her durumda
+    // kaybetmiş sayılır; skor tabloya işlenir.
+    {
       totalPlayed += 1;
       const winnerUid = effectiveWinnerId ? room.players[effectiveWinnerId]?.uid : null;
       if (winnerUid && winnerUid === uidLow) {
@@ -2298,6 +2337,14 @@ async function finishMatch(room, winnerId, reason) {
     }
   }
 
+  // Maçı yarıda bırakanı kaydet; sık ayrılanlar işaretlenir.
+  let leaverId = null;
+  let leavePenalty = null;
+  if (isForfeitOrLeave && effectiveWinnerId) {
+    leaverId = playerIds.find((id) => id !== effectiveWinnerId) || null;
+    if (leaverId) leavePenalty = await recordMatchLeave(room.players[leaverId]);
+  }
+
   for (const pid of playerIds) {
     const me = room.players[pid];
     if (me.uid) clearPendingDisconnectForUid(me.uid);
@@ -2346,6 +2393,7 @@ async function finishMatch(room, winnerId, reason) {
           }
         : null,
       leagues: LEAGUES,
+      leavePenalty: pid === leaverId ? leavePenalty : null,
     });
 
     if (me.ws) {
@@ -2355,14 +2403,6 @@ async function finishMatch(room, winnerId, reason) {
   }
 
   rooms.delete(room.roomId);
-  // Maçı yarıda bırakan oyundan çıkmış sayılır: skor bir sonrakine taşınmaz.
-  if (seriesSession && isForfeitOrLeave) {
-    try {
-      await resetFriendsSeries(seriesSession.pairKey);
-    } catch (err) {
-      console.warn(`[!] Arkadaş skoru sıfırlanamadı (${seriesSession.pairKey}): ${err.message}`);
-    }
-  }
 
   console.log(`[🏆] Oda ${room.roomId} tamamlandı. Kazanan: ${winnerId || 'BERABERE'} (${reason})`);
 }

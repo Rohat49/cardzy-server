@@ -61,6 +61,14 @@ try {
   console.error(`[!] presence.js yüklenemedi, çevrimiçi durumu KAPALI: ${err.message}`);
 }
 
+// Joker / Karıştır / ıskartadan alma kuralları; dosya yoksa yalnızca bunlar kapanır.
+let cardRules = null;
+try {
+  cardRules = require('./card_rules');
+} catch (err) {
+  console.error(`[!] card_rules.js yüklenemedi, yeni kartlar KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -73,6 +81,7 @@ if (!verifyAppleTransaction) OUTDATED_FILES.push('apple_purchase.js');
 if (!createPushNotifier) OUTDATED_FILES.push('push_notifier.js');
 if (!referralModule) OUTDATED_FILES.push('referral.js');
 if (!presenceModule) OUTDATED_FILES.push('presence.js');
+if (!cardRules) OUTDATED_FILES.push('card_rules.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -1770,7 +1779,7 @@ function shuffleArray(arr) {
   return arr;
 }
 
-function createFullDeck(rules = null) {
+function createFullDeck(rules = null, cardsV2 = false) {
   const deck = [];
   for (let copy = 0; copy < 2; copy++) {
     for (const color of CARD_COLORS) {
@@ -1787,11 +1796,20 @@ function createFullDeck(rules = null) {
       deck.push({ type: 'PLUS_TWO', value: 2, color });
     }
   }
+  if (cardsV2 && cardRules) {
+    deck.push(...cardRules.extraV2Cards());
+  }
   return shuffleArray(deck);
 }
 
 function isSpecialCard(card) {
+  if (cardRules) return cardRules.isSpecialCard(card);
   return card && (card.type === 'PLUS_ONE' || card.type === 'PLUS_TWO');
+}
+
+/** İki oyuncu da yeni kartları destekliyor mu? (botlar her zaman destekler) */
+function supportsCardsV2(ws) {
+  return Boolean(cardRules && ws && (ws.isBot || ws.cardsV2 === true));
 }
 
 function ensureDeckHasCards(room) {
@@ -1802,7 +1820,7 @@ function ensureDeckHasCards(room) {
     room.deck = shuffleArray([...room.discardPile]);
     room.discardPile = [topCard];
   } else {
-    room.deck = createFullDeck(room.rules);
+    room.deck = createFullDeck(room.rules, room.cardsV2 === true);
   }
 }
 
@@ -1910,6 +1928,7 @@ function normalizeUsername(raw) {
 }
 
 function canPlaceCard(playerState, card) {
+  if (cardRules) return cardRules.canPlaceAnywhere(playerState, card);
   if (!card || card.type !== 'NUMBER') return false;
   const val = card.value;
   if (val < 1 || val > SLOT_COUNT) return false;
@@ -2000,6 +2019,7 @@ function broadcastRoomState(room, eventMeta = null) {
       turnRemainingMs,
       turnDurationMs: room.turnDurationMs || TURN_DURATION_MS,
       deckCount: room.deck.length,
+      cardsV2: room.cardsV2 === true,
       serverTime: now,
       topDiscard: room.discardPile.length > 0
         ? room.discardPile[room.discardPile.length - 1]
@@ -2590,6 +2610,8 @@ wss.on('connection', (ws) => {
     }
 
     if (!data || typeof data !== 'object') return;
+
+    if (data.cardsV2 === true) ws.cardsV2 = true;
 
     switch (data.type) {
       case 'AUTHENTICATE':
@@ -3803,7 +3825,8 @@ function createMatchRoom(p1, p2, privateConfig = null) {
   const durationMinutes = privateConfig?.duration || 3;
   const matchDurationMs = privateConfig ? durationMinutes * 60 * 1000 : MATCH_DURATION_MS;
   const endsAt = now + matchDurationMs + INTRO_DELAY_MS;
-  const deck = createFullDeck(privateConfig?.rules || null);
+  const cardsV2 = supportsCardsV2(p1.ws) && supportsCardsV2(p2.ws);
+  const deck = createFullDeck(privateConfig?.rules || null, cardsV2);
 
   const p1Slots = createInitialSlots(deck);
   const p2Slots = createInitialSlots(deck);
@@ -3821,6 +3844,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
     rules: privateConfig?.rules || null,
     friendsLevelByUid: privateConfig?.friendsLevelByUid || null,
     isFriendsContinuation: privateConfig?.isFriendsContinuation === true,
+    cardsV2,
     deck,
     discardPile: [],
     turnPlayerId: firstPlayer.ws.id,
@@ -4089,6 +4113,36 @@ function handleGameAction(ws, data) {
       break;
     }
 
+    case 'TAKE_DISCARD': {
+      if (!room.cardsV2 || !cardRules) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'NOT_SUPPORTED',
+          message: 'Bu hamle bu maçta kapalı.',
+        });
+        return;
+      }
+      if (!cardRules.canTakeDiscard(player, room.discardPile)) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'DISCARD_NOT_USEFUL',
+          message: 'Iskartadaki kart işine yaramıyor, desteden çek.',
+        });
+        return;
+      }
+
+      const takenCard = room.discardPile.pop();
+      player.heldCard = takenCard;
+      player.placedThisTurn = false;
+
+      broadcastRoomState(room, {
+        kind: 'DISCARD_TAKEN',
+        actorId: ws.id,
+        card: takenCard,
+      });
+      break;
+    }
+
     case 'KEEP_SPECIAL_CARD': {
       const held = player.heldCard;
       if (!isSpecialCard(held)) {
@@ -4156,6 +4210,28 @@ function handleGameAction(ws, data) {
           message: 'Önce ortadaki açık kartını oyna.',
         });
         return;
+      }
+
+      // KARIŞTIR: rakibin sakladığı özel kartlar desteye döner, sıra sende
+      // kalır ve bir kart daha çekersin.
+      if (cardRules && cardRules.isShuffleCard(card)) {
+        if (source === 'SAVED') {
+          player.savedSpecialCards.splice(cardIndex, 1);
+        } else {
+          player.heldCard = null;
+        }
+        player.specialFromHeld = false;
+        player.pendingFlipCount = 0;
+        const removedCount = cardRules.applyShuffle(room, opponent, card, shuffleArray);
+        scheduleTurnTimer(room, 0);
+        broadcastRoomState(room, {
+          kind: 'SHUFFLE_USED',
+          actorId: ws.id,
+          targetPlayerId: opponentId,
+          card,
+          removedCount,
+        });
+        break;
       }
 
       const oppOpenCount = opponent.slots.filter((s) => s.revealed).length;
@@ -4226,6 +4302,12 @@ function handleGameAction(ws, data) {
       if (targetSlot.card) {
         room.deck.push(targetSlot.card);
         shuffleArray(room.deck);
+        if (room.cardsV2) {
+          const freshIdx = room.deck.findIndex((c) => c && c.type === 'NUMBER');
+          if (freshIdx !== -1) {
+            [targetSlot.card] = room.deck.splice(freshIdx, 1);
+          }
+        }
       }
 
       targetSlot.revealed = false;
@@ -4264,7 +4346,9 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      if (held.type !== 'NUMBER') {
+      const isJoker = Boolean(room.cardsV2 && cardRules && cardRules.isJokerCard(held));
+
+      if (held.type !== 'NUMBER' && !isJoker) {
         safeSend(ws, {
           type: 'INVALID_MOVE',
           code: 'SPECIAL_CANNOT_BE_PLACED',
@@ -4283,7 +4367,7 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      if (held.value < 1 || held.value > SLOT_COUNT) {
+      if (!isJoker && (held.value < 1 || held.value > SLOT_COUNT)) {
         safeSend(ws, {
           type: 'INVALID_MOVE',
           code: 'MUST_DISCARD_CARD',
@@ -4292,7 +4376,7 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      if (targetSlotIndex !== held.value) {
+      if (!isJoker && targetSlotIndex !== held.value) {
         safeSend(ws, {
           type: 'INVALID_MOVE',
           code: 'WRONG_SLOT',
@@ -4303,11 +4387,16 @@ function handleGameAction(ws, data) {
       }
 
       const slot = player.slots[targetSlotIndex - 1];
-      if (slot.revealed) {
+      const fitsSlot = room.cardsV2 && cardRules
+        ? cardRules.canPlaceAt(player, held, targetSlotIndex)
+        : !slot.revealed;
+      if (!fitsSlot) {
         safeSend(ws, {
           type: 'INVALID_MOVE',
           code: 'SLOT_ALREADY_OPEN',
-          message: 'Bu yuva zaten açık, kartı kenara atmalısın.',
+          message: isJoker
+            ? 'Joker sadece kapalı bir yuvaya konabilir.'
+            : 'Bu yuva zaten açık, kartı kenara atmalısın.',
         });
         return;
       }
@@ -4362,6 +4451,15 @@ function handleGameAction(ws, data) {
           type: 'INVALID_MOVE',
           code: 'SPECIAL_CANNOT_DISCARD',
           message: '+1 veya +2 kartını kullanabilir ya da elde tutabilirsin.',
+        });
+        return;
+      }
+
+      if (cardRules && cardRules.isJokerCard(held)) {
+        safeSend(ws, {
+          type: 'INVALID_MOVE',
+          code: 'JOKER_MUST_BE_PLACED',
+          message: 'Jokeri istediğin kapalı yuvaya koy.',
         });
         return;
       }

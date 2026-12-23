@@ -16,6 +16,14 @@
 // AYARLAR
 // ---------------------------------------------------------------------------
 
+// Joker / Karıştır kuralları (dosya yoksa bot eski kurallarla oynar).
+let cardRules = null;
+try {
+  cardRules = require('./card_rules');
+} catch (_) {
+  cardRules = null;
+}
+
 const LEAGUE_ORDER = ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND'];
 
 // Havuzdaki botların lig dağılımı (alt liglerde daha çok oyuncu olması doğal).
@@ -335,7 +343,30 @@ function createBotSystem(ctx) {
   function pickSavedIndex(saved, oppOpen) {
     const want = oppOpen >= 2 ? 'PLUS_TWO' : 'PLUS_ONE';
     const idx = saved.findIndex((c) => c.type === want);
-    return idx >= 0 ? idx : saved.length - 1;
+    if (idx >= 0) return idx;
+    for (let i = saved.length - 1; i >= 0; i--) {
+      if (saved[i].type === 'PLUS_ONE' || saved[i].type === 'PLUS_TWO') return i;
+    }
+    return -1;
+  }
+
+  // Jokeri, gerçek kartı en zor gelecek kapalı yuvaya koy (o sayıdan
+  // ıskartada ve açık yuvalarda en çok görülen). Acemi bot rastgele seçer.
+  function pickJokerSlot(room, me, opp, cfg) {
+    const closed = me.slots.filter((s) => !s.revealed).map((s) => s.slotIndex);
+    if (!closed.length) return null;
+    if (cfg.skill < 0.45 || Math.random() > cfg.skill) return pick(closed);
+    const seen = {};
+    const count = (c) => {
+      if (c && c.type === 'NUMBER') seen[c.value] = (seen[c.value] || 0) + 1;
+    };
+    (room.discardPile || []).forEach(count);
+    opp.slots.forEach((s) => s.revealed && count(s.card));
+    let best = closed[0];
+    for (const idx of closed) {
+      if ((seen[idx] || 0) > (seen[best] || 0)) best = idx;
+    }
+    return best;
   }
 
   function decide(room, me, safe) {
@@ -361,7 +392,19 @@ function createBotSystem(ctx) {
 
     // 2) Elde kart yok: saklı özel kartı kullan veya desteden çek
     if (held === null || held === undefined) {
-      if (saved.length > 0 && oppOpen > 0) {
+      const v2 = room.cardsV2 === true && cardRules;
+      // Rakip çok özel kart biriktirdiyse Karıştır ile dağıt.
+      const oppSaved = (opp.savedSpecialCards || []).length;
+      const shuffleIdx = v2 ? saved.findIndex((c) => c.type === 'SHUFFLE') : -1;
+      if (shuffleIdx >= 0 && (oppSaved >= 2 || (endgame && oppSaved >= 1)) && !mistake) {
+        return { action: 'ACTIVATE_SPECIAL_CARD', source: 'SAVED', cardIndex: shuffleIdx };
+      }
+      // Iskartadaki kart işine yarıyorsa onu al (beceri arttıkça daha sık fark eder).
+      if (v2 && cardRules.canTakeDiscard(me, room.discardPile) && Math.random() < 0.35 + cfg.skill * 0.6) {
+        return { action: 'TAKE_DISCARD' };
+      }
+      const flipIdx = pickSavedIndex(saved, oppOpen);
+      if (flipIdx >= 0 && oppOpen > 0) {
         let want =
           oppOpen >= cfg.useThreshold ||
           endgame ||
@@ -372,7 +415,7 @@ function createBotSystem(ctx) {
           return {
             action: 'ACTIVATE_SPECIAL_CARD',
             source: 'SAVED',
-            cardIndex: pickSavedIndex(saved, oppOpen),
+            cardIndex: flipIdx,
           };
         }
       }
@@ -382,10 +425,28 @@ function createBotSystem(ctx) {
     // 3) Sayı kartı: sunucu kuralı gereği uygun yuva kapalıysa yerleştirmek zorunlu
     if (held.type === 'NUMBER') {
       const v = held.value;
-      if (v >= 1 && v <= ctx.SLOT_COUNT && me.slots[v - 1] && !me.slots[v - 1].revealed) {
+      const fits = cardRules && room.cardsV2
+        ? cardRules.canPlaceAt(me, held, v)
+        : v >= 1 && v <= ctx.SLOT_COUNT && me.slots[v - 1] && !me.slots[v - 1].revealed;
+      if (fits) {
         return { action: 'PLACE_CARD', slotIndex: v };
       }
       return { action: 'DISCARD_CARD' };
+    }
+
+    // Joker: en mantıklı kapalı yuvaya
+    if (held.type === 'JOKER') {
+      const slotIndex = pickJokerSlot(room, me, opp, cfg);
+      return slotIndex ? { action: 'PLACE_CARD', slotIndex } : null;
+    }
+
+    // Karıştır: elden kullanmak fazladan kart çekmek demek; neredeyse her zaman kullan.
+    if (held.type === 'SHUFFLE') {
+      const oppSaved = (opp.savedSpecialCards || []).length;
+      if (oppSaved === 0 && saved.length < 4 && cfg.skill > 0.6 && Math.random() < 0.3) {
+        return { action: 'KEEP_SPECIAL_CARD' };
+      }
+      return { action: 'ACTIVATE_SPECIAL_CARD', source: 'HELD' };
     }
 
     // 4) Özel kart (+1 / +2) elde: hemen kullan ya da sakla
@@ -407,6 +468,7 @@ function createBotSystem(ctx) {
       DISCARD_CARD: [700, 1600],
       KEEP_SPECIAL_CARD: [1100, 2400],
       ACTIVATE_SPECIAL_CARD: [1200, 2600],
+      TAKE_DISCARD: [1000, 2200],
       FLIP_OPPONENT_SLOT: [900, 2000],
     };
     const [a, b] = ranges[action] || [900, 1900];

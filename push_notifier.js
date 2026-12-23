@@ -212,6 +212,56 @@ const MESSAGES = {
       ['⛄ Забери зимний набор, пока он не растаял!', 'Одень все свои карты в зимний наряд. В конце февраля набор уйдёт! ❄️'],
     ],
   },
+  referral_reward: {
+    tr: [
+      ['🎁 +1000 altın kazandın!', 'Arkadaşın {name} davetinle Cardzy\'ye katıldı. Altınların hesabında! 🪙'],
+      ['🤝 Davetin işe yaradı!', '{name} ilk maçını oynadı, sana +1000 altın geldi. Hadi harca! 🃏'],
+    ],
+    en: [
+      ['🎁 You earned +1000 gold!', 'Your friend {name} joined Cardzy with your invite. The gold is in your account! 🪙'],
+      ['🤝 Your invite worked!', '{name} played their first match, +1000 gold is yours. Go spend it! 🃏'],
+    ],
+    es: [
+      ['🎁 ¡Ganaste +1000 de oro!', 'Tu amigo {name} se unió a Cardzy con tu invitación. ¡El oro ya está en tu cuenta! 🪙'],
+      ['🤝 ¡Tu invitación funcionó!', '{name} jugó su primera partida, +1000 de oro para ti. ¡A gastarlo! 🃏'],
+    ],
+    it: [
+      ['🎁 Hai guadagnato +1000 oro!', 'Il tuo amico {name} è entrato in Cardzy con il tuo invito. L\'oro è nel tuo account! 🪙'],
+      ['🤝 Il tuo invito ha funzionato!', '{name} ha giocato la prima partita, +1000 oro per te. Spendilo! 🃏'],
+    ],
+    de: [
+      ['🎁 Du hast +1000 Gold verdient!', 'Dein Freund {name} ist über deine Einladung zu Cardzy gekommen. Das Gold ist da! 🪙'],
+      ['🤝 Deine Einladung hat geklappt!', '{name} hat das erste Spiel gespielt, +1000 Gold für dich. Los geht\'s! 🃏'],
+    ],
+    fr: [
+      ['🎁 Tu as gagné +1000 or !', 'Ton ami {name} a rejoint Cardzy grâce à ton invitation. L\'or est sur ton compte ! 🪙'],
+      ['🤝 Ton invitation a marché !', '{name} a joué son premier match, +1000 or pour toi. Fonce ! 🃏'],
+    ],
+    ar: [
+      ['🎁 ربحت +1000 ذهب!', 'انضم صديقك {name} إلى Cardzy بدعوتك. الذهب في حسابك! 🪙'],
+      ['🤝 دعوتك نجحت!', 'لعب {name} أول مباراة له، +1000 ذهب لك. هيا! 🃏'],
+    ],
+    hi: [
+      ['🎁 आपने +1000 गोल्ड जीते!', 'आपका दोस्त {name} आपके इनवाइट से Cardzy में आया। गोल्ड आपके खाते में है! 🪙'],
+      ['🤝 आपका इनवाइट काम कर गया!', '{name} ने पहला मैच खेला, +1000 गोल्ड आपके। चलो खेलें! 🃏'],
+    ],
+    el: [
+      ['🎁 Κέρδισες +1000 χρυσό!', 'Ο φίλος σου {name} μπήκε στο Cardzy με την πρόσκλησή σου. Ο χρυσός είναι δικός σου! 🪙'],
+      ['🤝 Η πρόσκλησή σου πέτυχε!', 'Ο/Η {name} έπαιξε τον πρώτο αγώνα, +1000 χρυσό για σένα! 🃏'],
+    ],
+    pl: [
+      ['🎁 Zdobyłeś +1000 złota!', 'Twój znajomy {name} dołączył do Cardzy z Twojego zaproszenia. Złoto jest na koncie! 🪙'],
+      ['🤝 Zaproszenie zadziałało!', '{name} zagrał pierwszy mecz, +1000 złota dla Ciebie. Do gry! 🃏'],
+    ],
+    pt: [
+      ['🎁 Ganhaste +1000 de ouro!', 'O teu amigo {name} entrou no Cardzy com o teu convite. O ouro já está na tua conta! 🪙'],
+      ['🤝 O teu convite resultou!', '{name} jogou a primeira partida, +1000 de ouro para ti. Bora! 🃏'],
+    ],
+    ru: [
+      ['🎁 Ты получил +1000 золота!', 'Твой друг {name} пришёл в Cardzy по твоему приглашению. Золото уже на счету! 🪙'],
+      ['🤝 Приглашение сработало!', '{name} сыграл первый матч, +1000 золота тебе. Вперёд! 🃏'],
+    ],
+  },
   league_week: {
     tr: [
       ['🏆 Yeni lig haftası başladı!', 'Geçen haftanın sonucunu gör ve bu hafta zirveye ilk sen çık! 🚀'],

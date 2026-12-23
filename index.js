@@ -2702,6 +2702,24 @@ wss.on('connection', (ws) => {
           presence.sendListTo(ws.uid).catch(() => {});
         }
         break;
+      // Ana ekrandaki "X oyuncu çevrimiçi" rozeti (gerçek oyuncular, bot yok).
+      case 'presence:count':
+        if (presence) {
+          safeSend(ws, { type: 'presence:count', count: presence.onlineCount() });
+        }
+        break;
+      // Lig gibi listelerde (arkadaş olmayanlar da) çevrimiçi durumu.
+      case 'presence:check':
+        if (ws.uid && presence && Array.isArray(data.uids)) {
+          const uids = data.uids.filter((u) => typeof u === 'string' && u).slice(0, 100);
+          safeSend(ws, {
+            type: 'presence:status',
+            online: uids
+              .filter((u) => presence.isOnline(u))
+              .map((u) => ({ uid: u, playing: Boolean(uidIsAlreadyPlaying(u)) })),
+          });
+        }
+        break;
 
       case 'GET_PLAYER_PROFILE': {
         if (!ws.uid) {

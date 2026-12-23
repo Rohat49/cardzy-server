@@ -45,6 +45,14 @@ try {
   console.error(`[!] push_notifier.js yüklenemedi, bildirimler KAPALI: ${err.message}`);
 }
 
+// Arkadaşını davet et (1000 + 1000 altın); dosya yoksa yalnızca davet kapanır.
+let referralModule = null;
+try {
+  referralModule = require('./referral');
+} catch (err) {
+  console.error(`[!] referral.js yüklenemedi, davet sistemi KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -55,6 +63,7 @@ const OUTDATED_FILES = [
 ].filter((key) => economy[key] === undefined).map((key) => `economy.${key}`);
 if (!verifyAppleTransaction) OUTDATED_FILES.push('apple_purchase.js');
 if (!createPushNotifier) OUTDATED_FILES.push('push_notifier.js');
+if (!referralModule) OUTDATED_FILES.push('referral.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -1583,6 +1592,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if ((path === '/referral-status' && req.method === 'GET')
+    || (['/referral-claim', '/referral-progress'].includes(path) && req.method === 'POST')) {
+    handleReferralHttp(req, res, path);
+    return;
+  }
+
   if (path === '/verify-purchase' && req.method === 'POST') {
     handleVerifyPurchaseHttp(req, res);
     return;
@@ -1633,6 +1648,58 @@ const pushNotifier = createPushNotifier && getMessaging
 if (pushNotifier) {
   pushNotifier.start();
   console.log('🔔 Bildirim sistemi aktif');
+}
+
+const referralService = referralModule
+  ? referralModule.createReferralService({
+      getDb: () => db,
+      FieldValue: FieldValue || admin.firestore.FieldValue,
+      Timestamp: { fromMillis: TimestampFromMillis },
+      calculateLeagueScore,
+      onReferrerRewarded: async (referrerUid, { name, gold }) => {
+        for (const client of wss.clients) {
+          if (client.uid === referrerUid && client.readyState === WebSocket.OPEN) {
+            safeSend(client, { type: 'referral:rewarded', name, gold });
+          }
+        }
+        if (pushNotifier) await pushNotifier.sendToUid(referrerUid, 'referral_reward', { name });
+      },
+    })
+  : null;
+
+async function handleReferralHttp(req, res, path) {
+  let uid;
+  try {
+    uid = await authenticateHttpRequest(req);
+  } catch (err) {
+    sendJson(res, 401, { ok: false, code: 'AUTH_REQUIRED', message: 'Oturum doğrulanamadı.' });
+    return;
+  }
+  if (!referralService) {
+    sendJson(res, 503, { ok: false, code: 'REFERRAL_UNAVAILABLE', message: 'Davet sistemi kapalı.' });
+    return;
+  }
+  try {
+    if (path === '/referral-status') {
+      sendJson(res, 200, { ok: true, ...(await referralService.status(uid)) });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (path === '/referral-claim') {
+      sendJson(res, 200, { ok: true, ...(await referralService.claim(uid, body?.code)) });
+      return;
+    }
+    const event = ['ad', 'check', 'seen'].includes(body?.event) ? body.event : 'check';
+    sendJson(res, 200, { ok: true, ...(await referralService.progress(uid, event)) });
+  } catch (err) {
+    const known = referralModule.REFERRAL_ERROR_MESSAGES[err.message];
+    if (known) {
+      sendJson(res, 409, { ok: false, code: err.message, message: known });
+      return;
+    }
+    console.warn(`[🎁 DAVET] ${path} hatası (${uid}): ${err.message}`);
+    sendJson(res, 500, { ok: false, code: 'SERVER_ERROR', message: 'Sunucu hatası, tekrar dene.' });
+  }
 }
 
 function notifyLeagueMoves(moves) {

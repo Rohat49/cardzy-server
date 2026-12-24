@@ -394,7 +394,8 @@ function createBotSystem(ctx) {
     if (held === null || held === undefined) {
       const v2 = room.cardsV2 === true && cardRules;
       // Rakip çok özel kart biriktirdiyse Karıştır ile dağıt.
-      const oppSaved = (opp.savedSpecialCards || []).length;
+      // Karıştır yalnızca rakibin +1/+2 kartlarını götürür (onun Karıştır'ı kalır).
+      const oppSaved = (opp.savedSpecialCards || []).filter((c) => c.type !== 'SHUFFLE').length;
       const shuffleIdx = v2 ? saved.findIndex((c) => c.type === 'SHUFFLE') : -1;
       if (shuffleIdx >= 0 && (oppSaved >= 2 || (endgame && oppSaved >= 1)) && !mistake) {
         return { action: 'ACTIVATE_SPECIAL_CARD', source: 'SAVED', cardIndex: shuffleIdx };
@@ -404,12 +405,13 @@ function createBotSystem(ctx) {
         return { action: 'TAKE_DISCARD' };
       }
       const flipIdx = pickSavedIndex(saved, oppOpen);
+      const flipCount = saved.filter((c) => c.type === 'PLUS_ONE' || c.type === 'PLUS_TWO').length;
       if (flipIdx >= 0 && oppOpen > 0) {
         let want =
           oppOpen >= cfg.useThreshold ||
           endgame ||
           oppOpen >= 6 ||
-          (saved.length >= 4 && oppOpen >= 1);
+          (flipCount >= 3 && oppOpen >= 1);
         if (mistake) want = !want;
         if (want && oppOpen > 0) {
           return {
@@ -442,7 +444,7 @@ function createBotSystem(ctx) {
 
     // Karıştır: elden kullanmak fazladan kart çekmek demek; neredeyse her zaman kullan.
     if (held.type === 'SHUFFLE') {
-      const oppSaved = (opp.savedSpecialCards || []).length;
+      const oppSaved = (opp.savedSpecialCards || []).filter((c) => c.type !== 'SHUFFLE').length;
       if (oppSaved === 0 && saved.length < 4 && cfg.skill > 0.6 && Math.random() < 0.3) {
         return { action: 'KEEP_SPECIAL_CARD' };
       }

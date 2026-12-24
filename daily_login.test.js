@@ -15,7 +15,8 @@ test('yeni oyuncu 1. günden başlar', () => {
   assert.deepStrictEqual(s, { claimedToday: false, claimedCount: 0, nextDay: 1 });
   const p = planClaim({}, '2026-12-24');
   assert.strictEqual(p.day, 1);
-  assert.strictEqual(p.gold, 50);
+  assert.strictEqual(p.gold, 100);
+  assert.strictEqual(planClaim({ loginStreakDay: 1, loginStreakDate: '2026-12-23' }, '2026-12-24').diamonds, 2);
 });
 
 test('üst üste girişte seri ilerler, 7. gün elmas', () => {
@@ -27,7 +28,7 @@ test('üst üste girişte seri ilerler, 7. gün elmas', () => {
     data = { ...data, ...last.update };
   }
   assert.strictEqual(last.day, 7);
-  assert.strictEqual(last.diamonds, 5);
+  assert.strictEqual(last.diamonds, 8);
   assert.strictEqual(last.gold, 0);
   // Ertesi gün yeni tur.
   assert.strictEqual(loginStatus(data, '2026-12-31').nextDay, 1);

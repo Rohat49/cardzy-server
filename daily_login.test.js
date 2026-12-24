@@ -49,3 +49,14 @@ test('bir gün kaçırılırsa seri sıfırlanır', () => {
   assert.strictEqual(s.claimedCount, 0);
   assert.strictEqual(planClaim(data, '2026-12-24').day, 1);
 });
+
+test('reklamla 2 kat: altın 2 kat, elmas +1, 7. gün değişmez', () => {
+  const day1 = planClaim({}, '2026-12-24', { doubled: true });
+  assert.strictEqual(day1.gold, 200);
+  assert.strictEqual(day1.doubled, true);
+  const day2 = planClaim({ loginStreakDay: 1, loginStreakDate: '2026-12-23' }, '2026-12-24', { doubled: true });
+  assert.strictEqual(day2.diamonds, 3);
+  const day7 = planClaim({ loginStreakDay: 6, loginStreakDate: '2026-12-23' }, '2026-12-24', { doubled: true });
+  assert.strictEqual(day7.diamonds, 8);
+  assert.strictEqual(day7.doubled, false);
+});

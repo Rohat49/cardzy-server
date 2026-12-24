@@ -50,18 +50,34 @@ function loginStatus(data = {}, today) {
   return { claimedToday: false, claimedCount, nextDay: claimedCount + 1 };
 }
 
+/**
+ * Ödüllü reklam izlenince: altın günleri 2 kat, elmas günleri +1 elmas.
+ * 7. gün sandığında reklam yoktur.
+ */
+function doubledReward(reward) {
+  if (reward.day >= 7) return reward;
+  return {
+    ...reward,
+    gold: reward.gold * 2,
+    diamonds: reward.diamonds > 0 ? reward.diamonds + 1 : 0,
+  };
+}
+
 function rewardForDay(day) {
   return DAILY_LOGIN_REWARDS[Math.min(7, Math.max(1, day)) - 1];
 }
 
 /** Ödülü alırken yazılacak alanlar; bugün alındıysa hata fırlatır. */
-function planClaim(data = {}, today) {
+function planClaim(data = {}, today, { doubled = false } = {}) {
   const status = loginStatus(data, today);
   if (status.claimedToday) throw new Error('LOGIN_ALREADY_CLAIMED');
   const day = status.nextDay;
-  const reward = rewardForDay(day);
+  const base = rewardForDay(day);
+  const isDoubled = doubled === true && day < 7;
+  const reward = isDoubled ? doubledReward(base) : base;
   return {
     day,
+    doubled: isDoubled,
     gold: reward.gold,
     diamonds: reward.diamonds,
     update: { loginStreakDay: day, loginStreakDate: today },
@@ -70,6 +86,7 @@ function planClaim(data = {}, today) {
 
 module.exports = {
   DAILY_LOGIN_REWARDS,
+  doubledReward,
   loginStatus,
   planClaim,
   previousDayKey,

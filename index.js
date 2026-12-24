@@ -273,6 +273,32 @@ try {
 }
 
 const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin.firestore.FieldValue.serverTimestamp());
+
+// Zorunlu güncelleme belgesi (app_config/version): yoksa açılışta bir kez,
+// kimseyi zorlamayan değerlerle (min_build 0) oluşturulur. Var olan belgeye
+// asla dokunulmaz; değerler Firebase konsolundan elle değiştirilir.
+async function ensureAppConfigVersion() {
+  if (!db) return;
+  try {
+    const ref = db.collection('app_config').doc('version');
+    const created = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) return false;
+      tx.set(ref, {
+        android_min_build: 0,
+        ios_min_build: 0,
+        android_latest_version: '1.1.1',
+        ios_latest_version: '1.1.1',
+        createdAt: ServerTimestamp(),
+      });
+      return true;
+    });
+    if (created) console.log('🆕 app_config/version oluşturuldu (min_build 0)');
+  } catch (err) {
+    console.warn(`⚠️ app_config/version kontrol edilemedi: ${err.message}`);
+  }
+}
+ensureAppConfigVersion();
 const TimestampFromMillis = (ms) => (Timestamp ? Timestamp.fromMillis(ms) : admin.firestore.Timestamp.fromMillis(ms));
 
 const memoryUserStore = new Map();

@@ -2,8 +2,8 @@
 
 // ===========================================================================
 // 7 GÜNLÜK GİRİŞ ÖDÜLÜ
-// - Her gün (Türkiye tarihi) bir kez alınır; 1–6. gün altın, 7. gün sandıktan
-//   elmas çıkar.
+// - Her gün (Türkiye tarihi) bir kez alınır; tek günler altın (100'den 50'şer
+//   artar), çift günler elmas (2'den 2'şer artar), 7. gün sandıktan elmas çıkar.
 // - Bir gün kaçırılırsa seri 1. günden başlar; 7. gün alındıktan sonra da
 //   ertesi gün yeni tur 1. günden başlar.
 // - Kullanıcı belgesinde: loginStreakDay (son alınan gün 1–7),
@@ -11,13 +11,13 @@
 // ===========================================================================
 
 const DAILY_LOGIN_REWARDS = Object.freeze([
-  Object.freeze({ day: 1, gold: 50, diamonds: 0 }),
-  Object.freeze({ day: 2, gold: 75, diamonds: 0 }),
-  Object.freeze({ day: 3, gold: 100, diamonds: 0 }),
-  Object.freeze({ day: 4, gold: 150, diamonds: 0 }),
+  Object.freeze({ day: 1, gold: 100, diamonds: 0 }),
+  Object.freeze({ day: 2, gold: 0, diamonds: 2 }),
+  Object.freeze({ day: 3, gold: 150, diamonds: 0 }),
+  Object.freeze({ day: 4, gold: 0, diamonds: 4 }),
   Object.freeze({ day: 5, gold: 200, diamonds: 0 }),
-  Object.freeze({ day: 6, gold: 250, diamonds: 0 }),
-  Object.freeze({ day: 7, gold: 0, diamonds: 5 }),
+  Object.freeze({ day: 6, gold: 0, diamonds: 6 }),
+  Object.freeze({ day: 7, gold: 0, diamonds: 8 }),
 ]);
 
 const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;

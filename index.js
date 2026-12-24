@@ -1881,7 +1881,7 @@ function createFullDeck(rules = null, cardsV2 = false) {
     }
   }
   if (cardsV2 && cardRules) {
-    deck.push(...cardRules.extraV2Cards());
+    deck.push(...cardRules.extraV2Cards(rules));
   }
   return shuffleArray(deck);
 }
@@ -1939,6 +1939,10 @@ function calculateUsefulDrawChance(room, player) {
     chance -= Math.min(0.22, (hits - 3) * 0.07);
   }
 
+  if (room.cardsV2) {
+    // v2: daha az şans, daha çok strateji; özel kartlar da gelebilsin.
+    return Math.max(0.12, Math.min(0.5, chance * 0.35));
+  }
   return Math.max(0.22, Math.min(0.86, chance));
 }
 
@@ -2062,6 +2066,7 @@ function handleTurnTimeout(roomId) {
   player.specialFromHeld = false;
   player.placedThisTurn = false;
   player.consecutiveHits = 0;
+  player.placementsThisTurn = 0;
   room.turnPlayerId = opponentId;
 
   scheduleTurnTimer(room, 0);
@@ -2117,6 +2122,9 @@ function broadcastRoomState(room, eventMeta = null) {
         heldCard: me.heldCard,
 
         savedSpecialCards: me.savedSpecialCards || [],
+        hasCarryCard: Boolean(me.carryCard),
+        chainLimit: room.cardsV2 && cardRules ? cardRules.chainLimitFor(me) : 0,
+        placementsThisTurn: me.placementsThisTurn || 0,
         pendingFlipCount: me.pendingFlipCount || 0,
         mustDiscard: me.heldCard && me.heldCard.type === 'NUMBER'
           ? !canPlaceCard(me, me.heldCard)
@@ -2133,6 +2141,8 @@ function broadcastRoomState(room, eventMeta = null) {
         heldCard: opp.heldCard,
 
         savedSpecialCards: opp.savedSpecialCards || [],
+        hasCarryCard: Boolean(opp.carryCard),
+        chainLimit: room.cardsV2 && cardRules ? cardRules.chainLimitFor(opp) : 0,
         pendingFlipCount: opp.pendingFlipCount || 0,
         openCount: opp.slots.filter((s) => s.revealed).length,
         slots: sanitizeSlots(opp.slots),
@@ -3993,8 +4003,11 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         playerSkillRating: p1.profile.playerSkillRating || 1000,
         careerWinStreak: p1.profile.winStreak || 0,
         leagueTier: p1.profile.leagueTier || 'BRONZE',
+        totalMatches: Number(p1.profile.totalMatches) || 0,
         heldCard: null,
-        savedSpecialCards: [],
+        carryCard: null,
+        placementsThisTurn: 0,
+        savedSpecialCards: cardsV2 && cardRules ? cardRules.startingSpecials() : [],
         pendingFlipCount: 0,
         specialFromHeld: false,
         dryStreak: 0,
@@ -4015,8 +4028,11 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         playerSkillRating: p2.profile.playerSkillRating || 1000,
         careerWinStreak: p2.profile.winStreak || 0,
         leagueTier: p2.profile.leagueTier || 'BRONZE',
+        totalMatches: Number(p2.profile.totalMatches) || 0,
         heldCard: null,
-        savedSpecialCards: [],
+        carryCard: null,
+        placementsThisTurn: 0,
+        savedSpecialCards: cardsV2 && cardRules ? cardRules.startingSpecials() : [],
         pendingFlipCount: 0,
         specialFromHeld: false,
         dryStreak: 0,
@@ -4225,7 +4241,10 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      const drawnCard = drawRandomCard(room, player);
+      // Seri sınırında saklanan kart varsa önce o gelir.
+      const fromCarry = Boolean(player.carryCard);
+      const drawnCard = fromCarry ? player.carryCard : drawRandomCard(room, player);
+      player.carryCard = null;
       player.heldCard = drawnCard;
       player.placedThisTurn = false;
 
@@ -4233,6 +4252,7 @@ function handleGameAction(ws, data) {
         kind: 'CARD_DRAWN',
         actorId: ws.id,
         card: drawnCard,
+        fromCarry,
       });
       break;
     }
@@ -4283,7 +4303,8 @@ function handleGameAction(ws, data) {
       }
 
       if (player.savedSpecialCards.length >= 5) {
-        const oldest = player.savedSpecialCards.shift();
+        const evictAt = cardRules ? cardRules.evictionIndex(player.savedSpecialCards) : 0;
+        const [oldest] = evictAt >= 0 ? player.savedSpecialCards.splice(evictAt, 1) : [];
         if (oldest) {
           room.deck.push(oldest);
           shuffleArray(room.deck);
@@ -4294,6 +4315,7 @@ function handleGameAction(ws, data) {
       player.heldCard = null;
       player.placedThisTurn = false;
       player.consecutiveHits = 0;
+      player.placementsThisTurn = 0;
 
       room.turnPlayerId = opponentId;
       scheduleTurnTimer(room, 0);
@@ -4445,6 +4467,7 @@ function handleGameAction(ws, data) {
       if (player.pendingFlipCount === 0 && player.specialFromHeld) {
         player.specialFromHeld = false;
         player.consecutiveHits = 0;
+        player.placementsThisTurn = 0;
         room.turnPlayerId = opponentId;
         scheduleTurnTimer(room, 0);
       }
@@ -4547,6 +4570,35 @@ function handleGameAction(ws, data) {
         return;
       }
 
+      // Seri sınırı (v2): bir turda en fazla 2 kart (usta oyuncu 3).
+      player.placementsThisTurn = (player.placementsThisTurn || 0) + 1;
+      const chainLimit = room.cardsV2 && cardRules ? cardRules.chainLimitFor(player) : Infinity;
+      if (player.placementsThisTurn >= chainLimit && player.heldCard) {
+        const next = player.heldCard;
+        const keep = cardRules.isJokerCard(next) || canPlaceCard(player, next);
+        if (keep) {
+          player.carryCard = next;
+        } else {
+          room.discardPile.push(next);
+        }
+        player.heldCard = null;
+        player.placedThisTurn = false;
+        player.placementsThisTurn = 0;
+        room.turnPlayerId = opponentId;
+        scheduleTurnTimer(room, 0);
+        broadcastRoomState(room, {
+          kind: 'CHAIN_LIMIT',
+          actorId: ws.id,
+          slotIndex: targetSlotIndex,
+          placedCard: held,
+          revealedCard: next,
+          carried: keep,
+          limit: chainLimit,
+          nextTurnPlayerId: opponentId,
+        });
+        break;
+      }
+
       scheduleTurnTimer(room, 0);
 
       broadcastRoomState(room, {
@@ -4608,6 +4660,7 @@ function handleGameAction(ws, data) {
 
       room.discardPile.push(held);
       player.heldCard = null;
+      player.placementsThisTurn = 0;
       room.turnPlayerId = opponentId;
 
       scheduleTurnTimer(room, 0);

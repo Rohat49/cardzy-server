@@ -69,6 +69,14 @@ try {
   console.error(`[!] card_rules.js yüklenemedi, yeni kartlar KAPALI: ${err.message}`);
 }
 
+// 7 günlük giriş ödülü; dosya yoksa yalnızca bu kapanır.
+let dailyLogin = null;
+try {
+  dailyLogin = require('./daily_login');
+} catch (err) {
+  console.error(`[!] daily_login.js yüklenemedi, 7 günlük giriş KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -80,6 +88,7 @@ const OUTDATED_FILES = [
 if (!verifyAppleTransaction) OUTDATED_FILES.push('apple_purchase.js');
 if (!createPushNotifier) OUTDATED_FILES.push('push_notifier.js');
 if (!referralModule) OUTDATED_FILES.push('referral.js');
+if (!dailyLogin) OUTDATED_FILES.push('daily_login.js');
 if (!presenceModule) OUTDATED_FILES.push('presence.js');
 if (!cardRules) OUTDATED_FILES.push('card_rules.js');
 if (OUTDATED_FILES.length) {
@@ -1222,7 +1231,47 @@ async function claimChestReward(uid) {
   });
 }
 
+// --- 7 GÜNLÜK GİRİŞ ÖDÜLÜ ---
+async function claimDailyLogin(uid) {
+  if (!dailyLogin) throw new Error('LOGIN_UNAVAILABLE');
+  const today = turkeyDateKey(Date.now());
+
+  if (!db) {
+    const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
+    const plan = dailyLogin.planClaim(profile, today);
+    profile.coin = Math.max(0, Number(profile.coin) || 0) + plan.gold;
+    profile.diamond = Math.max(0, Number(profile.diamond) || 0) + plan.diamonds;
+    Object.assign(profile, plan.update);
+    profile.leagueScore = calculateLeagueScore(profile);
+    memoryUserStore.set(uid, profile);
+    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds };
+  }
+
+  const profile = await loadPlayerProfile(uid);
+  const ref = db.collection('users').doc(profile.docId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.data();
+    if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    const plan = dailyLogin.planClaim(data, today);
+    const update = { ...plan.update, lastLoginRewardAt: ServerTimestamp() };
+    if (plan.gold > 0) {
+      const nextCoins = Math.max(0, Number(data.coin) || 0) + plan.gold;
+      update.coin = nextCoins;
+      update.leagueScore = calculateLeagueScore({ ...data, coin: nextCoins });
+    }
+    if (plan.diamonds > 0) {
+      update.diamond = Math.max(0, Number(data.diamond) || 0) + plan.diamonds;
+    }
+    tx.set(ref, update, { merge: true });
+    console.log(`[🎁 GİRİŞ] ${profile.docId} ${plan.day}. gün: +${plan.gold} altın +${plan.diamonds} elmas`);
+    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds };
+  });
+}
+
 const AD_ERROR_MESSAGES = {
+  LOGIN_ALREADY_CLAIMED: 'Bugünkü giriş ödülünü zaten aldın.',
+  LOGIN_UNAVAILABLE: 'Giriş ödülü şu an kullanılamıyor.',
   CHEST_LIMIT: 'Bugünkü sandık haklarını kullandın.',
   CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
   CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
@@ -1311,6 +1360,11 @@ async function handleAdHttp(req, res, path) {
     if (path === '/chest-reward') {
       const chest = await claimChestReward(uid);
       sendJson(res, 200, { ok: true, ...chest });
+      return;
+    }
+
+    if (path === '/daily-login') {
+      sendJson(res, 200, { ok: true, ...(await claimDailyLogin(uid)) });
       return;
     }
 
@@ -1602,7 +1656,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (['/ad-reward', '/chest-reward', '/match-bonus'].includes(path) && req.method === 'POST') {
+  if (['/ad-reward', '/chest-reward', '/match-bonus', '/daily-login'].includes(path) && req.method === 'POST') {
     handleAdHttp(req, res, path);
     return;
   }

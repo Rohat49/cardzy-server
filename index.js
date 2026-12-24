@@ -1232,19 +1232,20 @@ async function claimChestReward(uid) {
 }
 
 // --- 7 GÜNLÜK GİRİŞ ÖDÜLÜ ---
-async function claimDailyLogin(uid) {
+async function claimDailyLogin(uid, { doubled = false } = {}) {
   if (!dailyLogin) throw new Error('LOGIN_UNAVAILABLE');
+  if (uidIsAlreadyPlaying(uid)) throw new Error('LOGIN_IN_MATCH');
   const today = turkeyDateKey(Date.now());
 
   if (!db) {
     const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
-    const plan = dailyLogin.planClaim(profile, today);
+    const plan = dailyLogin.planClaim(profile, today, { doubled });
     profile.coin = Math.max(0, Number(profile.coin) || 0) + plan.gold;
     profile.diamond = Math.max(0, Number(profile.diamond) || 0) + plan.diamonds;
     Object.assign(profile, plan.update);
     profile.leagueScore = calculateLeagueScore(profile);
     memoryUserStore.set(uid, profile);
-    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds };
+    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds, doubled: plan.doubled };
   }
 
   const profile = await loadPlayerProfile(uid);
@@ -1253,7 +1254,7 @@ async function claimDailyLogin(uid) {
     const snap = await tx.get(ref);
     const data = snap.data();
     if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
-    const plan = dailyLogin.planClaim(data, today);
+    const plan = dailyLogin.planClaim(data, today, { doubled });
     const update = { ...plan.update, lastLoginRewardAt: ServerTimestamp() };
     if (plan.gold > 0) {
       const nextCoins = Math.max(0, Number(data.coin) || 0) + plan.gold;
@@ -1264,14 +1265,15 @@ async function claimDailyLogin(uid) {
       update.diamond = Math.max(0, Number(data.diamond) || 0) + plan.diamonds;
     }
     tx.set(ref, update, { merge: true });
-    console.log(`[🎁 GİRİŞ] ${profile.docId} ${plan.day}. gün: +${plan.gold} altın +${plan.diamonds} elmas`);
-    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds };
+    console.log(`[🎁 GİRİŞ] ${profile.docId} ${plan.day}. gün${plan.doubled ? ' (2 KAT)' : ''}: +${plan.gold} altın +${plan.diamonds} elmas`);
+    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds, doubled: plan.doubled };
   });
 }
 
 const AD_ERROR_MESSAGES = {
   LOGIN_ALREADY_CLAIMED: 'Bugünkü giriş ödülünü zaten aldın.',
   LOGIN_UNAVAILABLE: 'Giriş ödülü şu an kullanılamıyor.',
+  LOGIN_IN_MATCH: 'Maç sırasında giriş ödülü alınamaz.',
   CHEST_LIMIT: 'Bugünkü sandık haklarını kullandın.',
   CHEST_TOO_FAST: 'Çok hızlı denedin, birazdan tekrar dene.',
   CHEST_IN_MATCH: 'Maç sırasında sandık açılamaz.',
@@ -1364,7 +1366,9 @@ async function handleAdHttp(req, res, path) {
     }
 
     if (path === '/daily-login') {
-      sendJson(res, 200, { ok: true, ...(await claimDailyLogin(uid)) });
+      const body = await readJsonBody(req).catch(() => ({}));
+      const doubled = body?.doubled === true;
+      sendJson(res, 200, { ok: true, ...(await claimDailyLogin(uid, { doubled })) });
       return;
     }
 

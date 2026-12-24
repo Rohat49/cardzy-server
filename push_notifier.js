@@ -31,6 +31,18 @@ const CAMPAIGNS = [
   },
 ];
 
+// 7 günlük giriş ödülü; dosya yoksa yalnızca bu hatırlatma kapanır.
+let dailyLogin = null;
+try {
+  dailyLogin = require('./daily_login');
+} catch (_) {
+  dailyLogin = null;
+}
+
+function turkeyDayKey(nowMs) {
+  return new Date(nowMs + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 const INVALID_TOKEN_CODES = new Set([
   'messaging/registration-token-not-registered',
   'messaging/invalid-registration-token',
@@ -38,6 +50,56 @@ const INVALID_TOKEN_CODES = new Set([
 ]);
 
 const MESSAGES = {
+  login_reward: {
+    tr: [
+      ["🎁 {day}. gün ödülün hazır!", "Bugün gir, ödülünü topla. 7. günde sandıkta 💎 elmas var!"],
+      ["🔥 Serini bozma!", "{day}. gün ödülün seni bekliyor. 7 gün üst üste gir, elmasları kap! 💎"],
+    ],
+    en: [
+      ["🎁 Your day {day} reward is ready!", "Log in today and collect it. Diamonds 💎 wait in the day 7 chest!"],
+      ["🔥 Don't break your streak!", "Your day {day} reward is waiting. Log in 7 days in a row for diamonds! 💎"],
+    ],
+    es: [
+      ["🎁 ¡Tu premio del día {day} está listo!", "Entra hoy y recógelo. ¡El cofre del día 7 trae diamantes 💎!"],
+      ["🔥 ¡No rompas tu racha!", "Tu premio del día {day} te espera. ¡Entra 7 días seguidos y gana diamantes! 💎"],
+    ],
+    it: [
+      ["🎁 Il premio del giorno {day} è pronto!", "Entra oggi e riscuotilo. Il forziere del giorno 7 ha diamanti 💎!"],
+      ["🔥 Non interrompere la serie!", "Il premio del giorno {day} ti aspetta. Entra 7 giorni di fila per i diamanti! 💎"],
+    ],
+    de: [
+      ["🎁 Deine Tag-{day}-Belohnung ist bereit!", "Komm heute vorbei und hol sie dir. In der Truhe an Tag 7 warten Diamanten 💎!"],
+      ["🔥 Reiß deine Serie nicht ab!", "Deine Belohnung für Tag {day} wartet. 7 Tage in Folge = Diamanten! 💎"],
+    ],
+    fr: [
+      ["🎁 Ta récompense du jour {day} est prête !", "Connecte-toi aujourd'hui pour la récupérer. Le coffre du jour 7 contient des diamants 💎 !"],
+      ["🔥 Ne casse pas ta série !", "Ta récompense du jour {day} t'attend. 7 jours d'affilée = des diamants ! 💎"],
+    ],
+    ar: [
+      ["🎁 مكافأة اليوم {day} جاهزة!", "ادخل اليوم واجمعها. صندوق اليوم السابع فيه ألماس 💎!"],
+      ["🔥 لا تكسر سلسلتك!", "مكافأة اليوم {day} بانتظارك. ادخل 7 أيام متتالية واربح الألماس! 💎"],
+    ],
+    hi: [
+      ["🎁 दिन {day} का इनाम तैयार है!", "आज आइए और इनाम लीजिए। दिन 7 के चेस्ट में हीरे 💎 हैं!"],
+      ["🔥 अपनी स्ट्रीक मत तोड़िए!", "दिन {day} का इनाम इंतज़ार कर रहा है। लगातार 7 दिन आइए, हीरे पाइए! 💎"],
+    ],
+    el: [
+      ["🎁 Η ανταμοιβή της ημέρας {day} είναι έτοιμη!", "Μπες σήμερα και πάρ' την. Στο σεντούκι της 7ης μέρας έχει διαμάντια 💎!"],
+      ["🔥 Μη χάσεις το σερί σου!", "Η ανταμοιβή της ημέρας {day} σε περιμένει. 7 μέρες στη σειρά = διαμάντια! 💎"],
+    ],
+    pl: [
+      ["🎁 Nagroda za dzień {day} czeka!", "Wejdź dziś i ją odbierz. W skrzyni 7. dnia są diamenty 💎!"],
+      ["🔥 Nie przerywaj serii!", "Nagroda za dzień {day} czeka. Wejdź 7 dni z rzędu po diamenty! 💎"],
+    ],
+    pt: [
+      ["🎁 Seu prêmio do dia {day} está pronto!", "Entre hoje e pegue. O baú do dia 7 tem diamantes 💎!"],
+      ["🔥 Não quebre sua sequência!", "Seu prêmio do dia {day} está esperando. Entre 7 dias seguidos e ganhe diamantes! 💎"],
+    ],
+    ru: [
+      ["🎁 Награда за {day}-й день готова!", "Заходи сегодня и забирай. В сундуке 7-го дня — алмазы 💎!"],
+      ["🔥 Не прерывай серию!", "Награда за {day}-й день ждёт. Заходи 7 дней подряд — получишь алмазы! 💎"],
+    ],
+  },
   league_overtaken: {
     tr: [
       ['📉 {name} seni geçti!', 'Ligde bir basamak düştün. Hemen bir maç yap, yerini geri al! 🔥'],
@@ -429,7 +491,8 @@ function buildMessage(kind, lang, vars = {}, seed = Date.now()) {
   const variants = byLang[lang] || byLang.en;
   const [title, body] = variants[Math.abs(Math.floor(seed)) % variants.length];
   const name = String(vars.name || '').slice(0, 16) || 'Cardzy';
-  const fill = (text) => text.replace(/\{name\}/g, name);
+  const day = String(Math.floor(Number(vars.day) || 1));
+  const fill = (text) => text.replace(/\{name\}/g, name).replace(/\{day\}/g, day);
   return { title: fill(title), body: fill(body) };
 }
 
@@ -452,21 +515,34 @@ function createPushNotifier({
   let sweepRunning = false;
   let timer = null;
 
-  // Oyuncu kart setine sahip mi? (Bilinmiyorsa true: kampanya gönderilmez.)
-  async function playerOwnsCardSkin(uid, skinId) {
-    if (ownsCardSkin) return ownsCardSkin(uid, skinId);
+  async function loadUserData(uid) {
     const db = getDb();
-    if (!db) return true;
+    if (!db) return null;
     try {
       const index = await db.collection('_player_index').doc(uid).get();
       const playerId = index.data()?.playerId;
-      if (!playerId) return true;
+      if (!playerId) return null;
       const user = await db.collection('users').doc(playerId).get();
-      const owned = user.data()?.purchasedCardSkins;
-      return Array.isArray(owned) && owned.includes(skinId);
+      return user.data() || null;
     } catch (_) {
-      return true;
+      return null;
     }
+  }
+
+  // Oyuncu kart setine sahip mi? (Bilinmiyorsa true: kampanya gönderilmez.)
+  async function playerOwnsCardSkin(uid, skinId, userData) {
+    if (ownsCardSkin) return ownsCardSkin(uid, skinId);
+    const data = userData === undefined ? await loadUserData(uid) : userData;
+    if (!data) return true;
+    const owned = data.purchasedCardSkins;
+    return Array.isArray(owned) && owned.includes(skinId);
+  }
+
+  // Bugünkü giriş ödülü alınmadıysa { day } döner.
+  function pendingLoginReward(userData, nowMs) {
+    if (!dailyLogin || !userData) return null;
+    const status = dailyLogin.loginStatus(userData, turkeyDayKey(nowMs));
+    return status.claimedToday ? null : { day: status.nextDay };
   }
 
   async function sendToUid(uid, kind, vars = {}, nowMs = Date.now()) {
@@ -561,11 +637,21 @@ function createPushNotifier({
         if (isOnline(uid)) continue;
         const { dayKey, weekday } = localParts(nowMs, data.tzOffsetMin);
         let kind = weekday === 1 ? 'league_week' : 'daily_gift';
-        const campaign = activeCampaign(dayKey, weekday);
-        if (campaign && !(await playerOwnsCardSkin(uid, campaign.skinId))) {
-          kind = campaign.kind;
+        let vars = {};
+        const userData = ownsCardSkin ? undefined : await loadUserData(uid);
+        const login = pendingLoginReward(userData, nowMs);
+        if (login) {
+          kind = 'login_reward';
+          vars = { day: login.day };
         }
-        await sendToUid(uid, kind, {}, nowMs);
+        const campaign = activeCampaign(dayKey, weekday);
+        // Seri tehlikedeyse (2. gün ve sonrası) giriş hatırlatması önce gelir.
+        if (campaign && !(login && login.day >= 2)
+          && !(await playerOwnsCardSkin(uid, campaign.skinId, userData))) {
+          kind = campaign.kind;
+          vars = {};
+        }
+        await sendToUid(uid, kind, vars, nowMs);
       }
     } catch (err) {
       logger.warn(`[🔔 PUSH] Günlük tarama hatası: ${err.message}`);

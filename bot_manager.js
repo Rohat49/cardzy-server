@@ -75,8 +75,8 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 function createBotSystem(ctx) {
   const ENABLED = process.env.BOTS_ENABLED !== 'false';
   const POOL_SIZE = clamp(Number(process.env.BOT_POOL_SIZE) || 60, 10, 400);
-  const WAIT_MIN = Number(process.env.BOT_WAIT_MIN_MS) || 7000;
-  const WAIT_MAX = Math.max(WAIT_MIN + 1000, Number(process.env.BOT_WAIT_MAX_MS) || 16000);
+  const WAIT_MIN = Number(process.env.BOT_WAIT_MIN_MS) || 4000;
+  const WAIT_MAX = Math.max(WAIT_MIN + 1000, Number(process.env.BOT_WAIT_MAX_MS) || 8000);
 
   let pool = [];
   const busyBots = new Set(); // şu an maçta olan botlar

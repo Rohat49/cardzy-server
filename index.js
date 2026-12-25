@@ -77,6 +77,14 @@ try {
   console.error(`[!] daily_login.js yüklenemedi, 7 günlük giriş KAPALI: ${err.message}`);
 }
 
+// Günlük görevler; dosya yoksa yalnızca bu kapanır.
+let dailyQuests = null;
+try {
+  dailyQuests = require('./daily_quests');
+} catch (err) {
+  console.error(`[!] daily_quests.js yüklenemedi, günlük görevler KAPALI: ${err.message}`);
+}
+
 // Ödüllü reklam sunucu doğrulaması (SSV); dosya yoksa yalnızca bu kapanır.
 let adSsv = null;
 try {
@@ -100,6 +108,7 @@ if (!dailyLogin) OUTDATED_FILES.push('daily_login.js');
 if (!presenceModule) OUTDATED_FILES.push('presence.js');
 if (!cardRules) OUTDATED_FILES.push('card_rules.js');
 if (!adSsv) OUTDATED_FILES.push('ad_ssv.js');
+if (!dailyQuests) OUTDATED_FILES.push('daily_quests.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -1290,7 +1299,7 @@ async function claimDailyLogin(uid, { doubled = false } = {}) {
     Object.assign(profile, plan.update);
     profile.leagueScore = calculateLeagueScore(profile);
     memoryUserStore.set(uid, profile);
-    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds, doubled: plan.doubled };
+    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds, doubled: plan.doubled, surprise: plan.surprise === true };
   }
 
   const profile = await loadPlayerProfile(uid);
@@ -1311,11 +1320,89 @@ async function claimDailyLogin(uid, { doubled = false } = {}) {
     }
     tx.set(ref, update, { merge: true });
     console.log(`[🎁 GİRİŞ] ${profile.docId} ${plan.day}. gün${plan.doubled ? ' (2 KAT)' : ''}: +${plan.gold} altın +${plan.diamonds} elmas`);
-    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds, doubled: plan.doubled };
+    return { day: plan.day, gold: plan.gold, diamonds: plan.diamonds, doubled: plan.doubled, surprise: plan.surprise === true };
+  });
+}
+
+// --- GÜNLÜK GÖREVLER ---
+/** Maç bitince (eşleşme/bot) görev ilerlemesini yazar; maçı bekletmez. */
+async function recordDailyQuestProgress(room, winnerId, leaverId) {
+  const statesByUid = {};
+  if (!dailyQuests || room.matchSource === 'friends') return statesByUid;
+  const today = turkeyDateKey(Date.now());
+  for (const [pid, p] of Object.entries(room.players)) {
+    if (!p || p.isBot || !p.uid || pid === leaverId) continue;
+    const progress = {
+      played: 1,
+      won: winnerId && winnerId === pid ? 1 : 0,
+      jokers: Math.max(0, Number(p.jokersPlaced) || 0),
+    };
+    try {
+      if (!db) {
+        const profile = memoryUserStore.get(p.uid) || (await loadPlayerProfile(p.uid));
+        profile.dailyQuests = dailyQuests.addProgress(profile, today, progress);
+        memoryUserStore.set(p.uid, profile);
+        statesByUid[p.uid] = profile.dailyQuests;
+        continue;
+      }
+      const docId = p.docId || (await loadPlayerProfile(p.uid)).docId;
+      const ref = db.collection('users').doc(docId);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists || snap.data()?.uid !== p.uid) return;
+        const next = dailyQuests.addProgress(snap.data(), today, progress);
+        tx.set(ref, { dailyQuests: next }, { merge: true });
+        statesByUid[p.uid] = next;
+      });
+    } catch (err) {
+      console.warn(`[!] Görev ilerlemesi yazılamadı (${p.uid}): ${err.message}`);
+    }
+  }
+  return statesByUid;
+}
+
+async function claimDailyQuest(uid, questId) {
+  if (!dailyQuests) throw new Error('QUEST_UNAVAILABLE');
+  const today = turkeyDateKey(Date.now());
+  const applyPlan = (data, plan) => {
+    const update = { dailyQuests: plan.state };
+    if (plan.gold > 0) {
+      const nextCoins = Math.max(0, Number(data.coin) || 0) + plan.gold;
+      update.coin = nextCoins;
+      update.leagueScore = calculateLeagueScore({ ...data, coin: nextCoins });
+    }
+    if (plan.diamonds > 0) {
+      update.diamond = Math.max(0, Number(data.diamond) || 0) + plan.diamonds;
+    }
+    return update;
+  };
+
+  if (!db) {
+    const profile = memoryUserStore.get(uid) || (await loadPlayerProfile(uid));
+    const plan = dailyQuests.planQuestClaim(profile, today, String(questId || ''));
+    Object.assign(profile, applyPlan(profile, plan));
+    memoryUserStore.set(uid, profile);
+    return { questId: plan.quest.id, gold: plan.gold, diamonds: plan.diamonds };
+  }
+
+  const profile = await loadPlayerProfile(uid);
+  const ref = db.collection('users').doc(profile.docId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.data();
+    if (!snap.exists || data?.uid !== uid) throw new Error('PLAYER_PROFILE_NOT_FOUND');
+    const plan = dailyQuests.planQuestClaim(data, today, String(questId || ''));
+    tx.set(ref, applyPlan(data, plan), { merge: true });
+    console.log(`[🎯 GÖREV] ${profile.docId} ${plan.quest.id}: +${plan.gold} altın +${plan.diamonds} elmas`);
+    return { questId: plan.quest.id, gold: plan.gold, diamonds: plan.diamonds };
   });
 }
 
 const AD_ERROR_MESSAGES = {
+  QUEST_UNAVAILABLE: 'Görevler şu an kullanılamıyor.',
+  QUEST_UNKNOWN: 'Böyle bir görev yok.',
+  QUEST_NOT_DONE: 'Bu görev henüz tamamlanmadı.',
+  QUEST_ALREADY_CLAIMED: 'Bu görevin ödülünü zaten aldın.',
   AD_NOT_VERIFIED: 'Reklam izlemesi doğrulanamadı, tekrar dene.',
   LOGIN_ALREADY_CLAIMED: 'Bugünkü giriş ödülünü zaten aldın.',
   LOGIN_UNAVAILABLE: 'Giriş ödülü şu an kullanılamıyor.',
@@ -1484,6 +1571,11 @@ async function handleAdHttp(req, res, path) {
       const doubled = body?.doubled === true;
       if (doubled) await checkAdToken(uid, adToken, 'giris_2kat');
       sendJson(res, 200, { ok: true, ...(await claimDailyLogin(uid, { doubled })) });
+      return;
+    }
+
+    if (path === '/daily-quest') {
+      sendJson(res, 200, { ok: true, ...(await claimDailyQuest(uid, body?.questId)) });
       return;
     }
 
@@ -1787,7 +1879,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (['/ad-reward', '/chest-reward', '/match-bonus', '/daily-login'].includes(path) && req.method === 'POST') {
+  if (['/ad-reward', '/chest-reward', '/match-bonus', '/daily-login', '/daily-quest'].includes(path) && req.method === 'POST') {
     handleAdHttp(req, res, path);
     return;
   }
@@ -2061,8 +2153,40 @@ function calculateUsefulDrawChance(room, player) {
   return Math.max(0.22, Math.min(0.86, chance));
 }
 
+/** Maçın geçen kısmı (0–1), tanıtım süresi hariç. */
+function matchTimeProgress(room) {
+  const now = Date.now();
+  const activeStart = (room.startedAt || now) + INTRO_DELAY_MS;
+  const total = Math.max(30000, (room.endsAt || now) - activeStart);
+  return Math.min(1, Math.max(0, now - activeStart) / total);
+}
+
 function drawRandomCard(room, player = null) {
   ensureDeckHasCards(room);
+
+  // v2: şans esaslı çekiş; geride kalan ve karavana serisindeki oyuncu biraz
+  // desteklenir, zaman ilerledikçe isabet artar (maç süreden bitmesin).
+  if (room.cardsV2 && cardRules && cardRules.drawOdds && player && Array.isArray(player.slots)) {
+    const opp = Object.values(room.players || {}).find((p) => p && p !== player);
+    const myOpen = player.slots.filter((s) => s.revealed).length;
+    const oppOpen = opp ? opp.slots.filter((s) => s.revealed).length : myOpen;
+    const progress = matchTimeProgress(room);
+    const odds = cardRules.drawOdds({
+      closedCount: SLOT_COUNT - myOpen,
+      openDiff: oppOpen - myOpen,
+      dryStreak: Number(player.dryStreak) || 0,
+      timeProgress: progress,
+    });
+    const idx = cardRules.pickDrawIndex(
+      room.deck,
+      player,
+      Math.random() < odds,
+      Math.random,
+      cardRules.missSpecialShare ? cardRules.missSpecialShare(progress) : 0.38,
+    );
+    const [picked] = room.deck.splice(idx, 1);
+    if (picked) return picked;
+  }
 
   if (player && Array.isArray(player.slots)) {
     const neededSlots = new Set();
@@ -2553,6 +2677,16 @@ async function finishMatch(room, winnerId, reason) {
     leaverId = playerIds.find((id) => id !== effectiveWinnerId) || null;
     if (leaverId) leavePenalty = await recordMatchLeave(room.players[leaverId]);
   }
+  // Maç sonu ekranı görev ilerlemesini göstersin (en fazla 2,5 sn beklenir).
+  let questStatesByUid = {};
+  try {
+    questStatesByUid = await Promise.race([
+      recordDailyQuestProgress(room, effectiveWinnerId, leaverId),
+      new Promise((resolve) => setTimeout(() => resolve({}), 2500)),
+    ]);
+  } catch (_) {
+    questStatesByUid = {};
+  }
 
   for (const pid of playerIds) {
     const me = room.players[pid];
@@ -2603,6 +2737,8 @@ async function finishMatch(room, winnerId, reason) {
         : null,
       leagues: LEAGUES,
       leavePenalty: pid === leaverId ? leavePenalty : null,
+      dailyQuests: questStatesByUid[me.uid] || null,
+      yourTotalMatches: Number.isFinite(Number(me.totalMatches)) ? Number(me.totalMatches) : null,
     };
     safeSend(me.ws, gameOverPayload);
     if (me.uid && !me.isBot) rememberGameOver(me.uid, gameOverPayload);
@@ -4678,9 +4814,25 @@ function handleGameAction(ws, data) {
         return;
       }
 
-      const revealedUnderneathCard = slot.card;
+      let revealedUnderneathCard = slot.card;
+      if (isJoker) player.jokersPlaced = (player.jokersPlaced || 0) + 1;
       slot.card = held;
       slot.revealed = true;
+      // v2: altından açılan kart. 2. kart sık, 3. kart nadir, 4. kart hiç
+      // (işe yaramazsa eskisi gibi kenara atılır ve sıra geçer).
+      if (room.cardsV2 && cardRules && cardRules.chainOdds) {
+        const placedSoFar = (player.placementsThisTurn || 0) + 1;
+        const chainP = cardRules.chainOdds(placedSoFar, {
+          master: cardRules.isMasterPlayer(player),
+          timeProgress: matchTimeProgress(room),
+        });
+        revealedUnderneathCard = cardRules.steerRevealed(
+          room.deck,
+          player,
+          revealedUnderneathCard,
+          Math.random() < chainP,
+        );
+      }
       player.heldCard = revealedUnderneathCard;
       player.placedThisTurn = true;
       player.dryStreak = 0;
@@ -4704,8 +4856,9 @@ function handleGameAction(ws, data) {
       player.placementsThisTurn = (player.placementsThisTurn || 0) + 1;
       const chainLimit = room.cardsV2 && cardRules ? cardRules.chainLimitFor(player) : Infinity;
       if (player.placementsThisTurn >= chainLimit && player.heldCard) {
+        // Güvenlik sınırı (çok nadir): kart saklanmaz, kenara atılır.
         const next = player.heldCard;
-        const keep = cardRules.isJokerCard(next) || canPlaceCard(player, next);
+        const keep = false;
         if (keep) {
           player.carryCard = next;
         } else {

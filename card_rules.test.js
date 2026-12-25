@@ -70,21 +70,80 @@ test('shuffle sends opponent +1/+2 to deck, keeps their own shuffle, removes use
   assert.equal(none, 0);
 });
 
-test('v2 extra cards: 6 joker, +8 PLUS_ONE, +4 PLUS_TWO, no shuffle in deck', () => {
+test('v2 extra cards: 6 joker, 1 shuffle, 2 PLUS_ONE, 2 PLUS_TWO', () => {
   const extra = rules.extraV2Cards();
   assert.equal(extra.filter((c) => c.type === 'JOKER').length, 6);
-  assert.equal(extra.filter((c) => c.type === 'SHUFFLE').length, 0);
-  assert.equal(extra.filter((c) => c.type === 'PLUS_ONE').length, 8);
-  assert.equal(extra.filter((c) => c.type === 'PLUS_TWO').length, 4);
+  assert.equal(extra.filter((c) => c.type === 'SHUFFLE').length, 1);
+  assert.equal(extra.filter((c) => c.type === 'PLUS_ONE').length, 2);
+  assert.equal(extra.filter((c) => c.type === 'PLUS_TWO').length, 2);
   const noPlus = rules.extraV2Cards({ plusOneEnabled: false, plusTwoEnabled: false });
-  assert.equal(noPlus.filter((c) => c.type !== 'JOKER').length, 0);
-  assert.deepEqual(rules.startingSpecials().map((c) => c.type), ['SHUFFLE']);
+  assert.equal(noPlus.filter((c) => c.type !== 'JOKER' && c.type !== 'SHUFFLE').length, 0);
+  assert.deepEqual(rules.startingSpecials(), []);
 });
 
-test('chain limit: 2 normally, 3 for masters', () => {
-  assert.equal(rules.chainLimitFor({ totalMatches: 10, playerSkillRating: 1600 }), 2);
-  assert.equal(rules.chainLimitFor({ totalMatches: 500, playerSkillRating: 1100 }), 2);
+test('chain safety cap is 3 for everyone; chain odds: 2nd often, 3rd rare, 4th never', () => {
+  assert.equal(rules.chainLimitFor({ totalMatches: 10, playerSkillRating: 1600 }), 3);
   assert.equal(rules.chainLimitFor({ totalMatches: 500, playerSkillRating: 1400 }), 3);
+  assert.ok(rules.chainOdds(1) >= 0.33 && rules.chainOdds(1) <= 0.45);
+  assert.ok(rules.chainOdds(1, { hot: true }) > rules.chainOdds(1));
+  assert.ok(rules.chainOdds(2, { hot: true }) <= 0.15);
+  assert.equal(rules.chainOdds(3, { hot: true, timeProgress: 1 }), 0);
+  assert.ok(rules.chainOdds(2) <= 0.08);
+  assert.ok(rules.chainOdds(2, { master: true }) > rules.chainOdds(2));
+  assert.ok(rules.chainOdds(2, { timeProgress: 1 }) <= 0.35);
+  assert.equal(rules.chainOdds(3), 0);
+  assert.equal(rules.chainOdds(3, { timeProgress: 1 }), 0);
+});
+
+test('draw odds: luck-based, helps the trailing / dry player, rises with time', () => {
+  const base = rules.drawOdds({ closedCount: 8 });
+  assert.ok(base > 0.45 && base < 0.6);
+  assert.ok(rules.drawOdds({ closedCount: 8, hot: true }) > base + 0.1);
+  assert.ok(rules.drawOdds({ closedCount: 8, openDiff: 3 }) > base);
+  assert.ok(rules.drawOdds({ closedCount: 8, openDiff: -3 }) < base);
+  assert.ok(rules.drawOdds({ closedCount: 8, dryStreak: 2 }) > base);
+  assert.ok(rules.drawOdds({ closedCount: 4, timeProgress: 0.9 }) > 0.85);
+  assert.equal(rules.drawOdds({ closedCount: 0 }), 0);
+});
+
+test('pickDrawIndex honours useful / miss; steerRevealed swaps with the deck', () => {
+  const p = player([1, 2, 3, 4, 5, 6, 7]); // yalnızca 8. yuva kapalı
+  const deck = [num(8), num(9), num(0), { type: 'PLUS_ONE' }, JOKER];
+  for (let i = 0; i < 20; i++) {
+    const u = deck[rules.pickDrawIndex(deck, p, true)];
+    assert.ok(rules.isUsefulCard(p, u));
+    const m = deck[rules.pickDrawIndex(deck, p, false)];
+    assert.ok(!rules.isUsefulCard(p, m));
+  }
+  const d2 = [num(9), num(8)];
+  const out = rules.steerRevealed(d2, p, num(0), true, () => 0.99);
+  assert.equal(out.value, 8);
+  assert.ok(d2.some((c) => c.value === 0)); // değişen kart desteye döndü
+  const d3 = [num(8), num(9)];
+  const miss = rules.steerRevealed(d3, p, num(8), false, () => 0);
+  assert.ok(!rules.isUsefulCard(p, miss));
+  assert.equal(d3.filter((c) => c.value === 8).length, 2);
+});
+
+test('shuffle comes from the deck exactly once, early in the match', () => {
+  const room = { deck: [num(1), SHUFFLE, num(2)] };
+  let got = 0;
+  for (let i = 0; i < 30; i++) {
+    const idx = rules.shuffleDrawIndex(room, () => 0.5);
+    if (idx >= 0) { got++; assert.equal(room.deck[idx].type, 'SHUFFLE'); assert.ok(i + 1 >= 4 && i + 1 <= 10); }
+  }
+  assert.equal(got, 1);
+  const p = player([1, 2, 3]);
+  for (let i = 0; i < 20; i++) {
+    const m = [num(9), SHUFFLE, { type: 'PLUS_ONE' }][rules.pickDrawIndex([num(9), SHUFFLE, { type: 'PLUS_ONE' }], p, false, Math.random, 1)];
+    assert.notEqual(m.type, 'SHUFFLE');
+  }
+});
+
+test('hot turns are occasional', () => {
+  assert.equal(rules.rollHotTurn(() => 0.1), true);
+  assert.equal(rules.rollHotTurn(() => 0.9), false);
+  assert.ok(rules.HOT_TURN_RATE > 0.1 && rules.HOT_TURN_RATE < 0.4);
 });
 
 test('eviction keeps shuffle; carry card blocks taking discard', () => {

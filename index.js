@@ -2078,7 +2078,9 @@ function createFullDeck(rules = null, cardsV2 = false) {
       }
     }
   }
-  for (const color of CARD_COLORS) {
+  // v2: +1/+2 yalnızca extraV2Cards'tan gelir (maç boyunca 2'şer tane).
+  const v2Deck = Boolean(cardsV2 && cardRules);
+  for (const color of v2Deck ? [] : CARD_COLORS) {
     if (!rules || rules.plusOneEnabled !== false) {
       deck.push({ type: 'PLUS_ONE', value: 1, color });
     }
@@ -2086,7 +2088,7 @@ function createFullDeck(rules = null, cardsV2 = false) {
       deck.push({ type: 'PLUS_TWO', value: 2, color });
     }
   }
-  if (cardsV2 && cardRules) {
+  if (v2Deck) {
     deck.push(...cardRules.extraV2Cards(rules));
   }
   return shuffleArray(deck);
@@ -2170,12 +2172,21 @@ function drawRandomCard(room, player = null) {
     const opp = Object.values(room.players || {}).find((p) => p && p !== player);
     const myOpen = player.slots.filter((s) => s.revealed).length;
     const oppOpen = opp ? opp.slots.filter((s) => s.revealed).length : myOpen;
+    // KARIŞTIR: maç başına bir kez, zamanı gelince desteden gelir.
+    if (cardRules.shuffleDrawIndex) {
+      const si = cardRules.shuffleDrawIndex(room, Math.random);
+      if (si >= 0) {
+        const [sh] = room.deck.splice(si, 1);
+        if (sh) return sh;
+      }
+    }
     const progress = matchTimeProgress(room);
     const odds = cardRules.drawOdds({
       closedCount: SLOT_COUNT - myOpen,
       openDiff: oppOpen - myOpen,
       dryStreak: Number(player.dryStreak) || 0,
       timeProgress: progress,
+      hot: Boolean(player.hotTurn),
     });
     const idx = cardRules.pickDrawIndex(
       room.deck,
@@ -4273,7 +4284,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         heldCard: null,
         carryCard: null,
         placementsThisTurn: 0,
-        savedSpecialCards: cardsV2 && cardRules ? cardRules.startingSpecials() : [],
+        savedSpecialCards: [],
         pendingFlipCount: 0,
         specialFromHeld: false,
         dryStreak: 0,
@@ -4298,7 +4309,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         heldCard: null,
         carryCard: null,
         placementsThisTurn: 0,
-        savedSpecialCards: cardsV2 && cardRules ? cardRules.startingSpecials() : [],
+        savedSpecialCards: [],
         pendingFlipCount: 0,
         specialFromHeld: false,
         dryStreak: 0,
@@ -4509,6 +4520,11 @@ function handleGameAction(ws, data) {
 
       // Seri sınırında saklanan kart varsa önce o gelir.
       const fromCarry = Boolean(player.carryCard);
+      // v2: tur başında şanslı tur zarı (oyun ara sıra hızlansın).
+      if (room.cardsV2 && cardRules && cardRules.rollHotTurn && !player.placedThisTurn
+          && !(player.placementsThisTurn > 0)) {
+        player.hotTurn = cardRules.rollHotTurn(Math.random);
+      }
       const drawnCard = fromCarry ? player.carryCard : drawRandomCard(room, player);
       player.carryCard = null;
       player.heldCard = drawnCard;
@@ -4667,8 +4683,11 @@ function handleGameAction(ws, data) {
         player.specialFromHeld = true;
       }
 
-      room.deck.push(card);
-      shuffleArray(room.deck);
+      // v2: kullanılan +1/+2 oyundan çıkar (maç boyunca 2'şer tane).
+      if (!room.cardsV2) {
+        room.deck.push(card);
+        shuffleArray(room.deck);
+      }
 
       player.pendingFlipCount = actualFlips;
 
@@ -4825,6 +4844,7 @@ function handleGameAction(ws, data) {
         const chainP = cardRules.chainOdds(placedSoFar, {
           master: cardRules.isMasterPlayer(player),
           timeProgress: matchTimeProgress(room),
+          hot: Boolean(player.hotTurn),
         });
         revealedUnderneathCard = cardRules.steerRevealed(
           room.deck,

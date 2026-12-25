@@ -77,6 +77,14 @@ try {
   console.error(`[!] daily_login.js yüklenemedi, 7 günlük giriş KAPALI: ${err.message}`);
 }
 
+// Ödüllü reklam sunucu doğrulaması (SSV); dosya yoksa yalnızca bu kapanır.
+let adSsv = null;
+try {
+  adSsv = require('./ad_ssv');
+} catch (err) {
+  console.error(`[!] ad_ssv.js yüklenemedi, reklam doğrulama KAPALI: ${err.message}`);
+}
+
 // index.js ile birlikte yüklenmeyen eski dosyaları açılışta ve /health'te göster.
 const OUTDATED_FILES = [
   'MINIMUM_MATCH_BALANCE',
@@ -91,6 +99,7 @@ if (!referralModule) OUTDATED_FILES.push('referral.js');
 if (!dailyLogin) OUTDATED_FILES.push('daily_login.js');
 if (!presenceModule) OUTDATED_FILES.push('presence.js');
 if (!cardRules) OUTDATED_FILES.push('card_rules.js');
+if (!adSsv) OUTDATED_FILES.push('ad_ssv.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -100,6 +109,7 @@ const HEARTBEAT_INTERVAL_MS = 20000;
 const RECONNECT_GRACE_MS = 15000;
 const MAX_NAME_LENGTH = 16;
 const MATCH_DURATION_MS = 3 * 60 * 1000;
+const MATCH_DURATION_V2_MIN = 4;
 const TURN_DURATION_MS = 15 * 1000;
 const INTRO_DELAY_MS = 7200;
 const SLOT_COUNT = 8;
@@ -277,18 +287,27 @@ const ServerTimestamp = () => (FieldValue ? FieldValue.serverTimestamp() : admin
 // Zorunlu güncelleme belgesi (app_config/version): yoksa açılışta bir kez,
 // kimseyi zorlamayan değerlerle (min_build 0) oluşturulur. Var olan belgeye
 // asla dokunulmaz; değerler Firebase konsolundan elle değiştirilir.
+const IOS_STORE_URL = 'https://apps.apple.com/tr/app/cardzy-online-fast-card-duel/id6850221897?l=tr';
+
 async function ensureAppConfigVersion() {
   if (!db) return;
   try {
     const ref = db.collection('app_config').doc('version');
     const created = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      if (snap.exists) return false;
+      if (snap.exists) {
+        // Mağaza linki eksikse yalnızca onu ekle (diğer alanlara dokunma).
+        if (!snap.data()?.ios_store_url) {
+          tx.update(ref, { ios_store_url: IOS_STORE_URL });
+        }
+        return false;
+      }
       tx.set(ref, {
         android_min_build: 0,
         ios_min_build: 0,
         android_latest_version: '1.1.1',
         ios_latest_version: '1.1.1',
+        ios_store_url: IOS_STORE_URL,
         createdAt: ServerTimestamp(),
       });
       return true;
@@ -1297,6 +1316,7 @@ async function claimDailyLogin(uid, { doubled = false } = {}) {
 }
 
 const AD_ERROR_MESSAGES = {
+  AD_NOT_VERIFIED: 'Reklam izlemesi doğrulanamadı, tekrar dene.',
   LOGIN_ALREADY_CLAIMED: 'Bugünkü giriş ödülünü zaten aldın.',
   LOGIN_UNAVAILABLE: 'Giriş ödülü şu an kullanılamıyor.',
   LOGIN_IN_MATCH: 'Maç sırasında giriş ödülü alınamaz.',
@@ -1365,6 +1385,71 @@ async function claimMatchBonus(uid, roomId) {
   });
 }
 
+// --- Ödüllü reklam doğrulama (SSV) ---
+const ssvKeyStore = adSsv ? adSsv.createKeyStore() : null;
+const memoryAdTokens = new Map();
+const adTokenLedger = adSsv ? adSsv.createTokenLedger({
+  async get(token) {
+    if (!db) return memoryAdTokens.get(token) || null;
+    const snap = await db.collection('adRewardTokens').doc(token).get();
+    return snap.exists ? snap.data() : null;
+  },
+  async set(token, data) {
+    if (!db) {
+      memoryAdTokens.set(token, data);
+      return;
+    }
+    await db.collection('adRewardTokens').doc(token).set(data);
+  },
+}) : null;
+
+async function handleAdSsvCallback(req, res) {
+  const rawQuery = (req.url || '').split('?').slice(1).join('?');
+  try {
+    let keys = await ssvKeyStore.get();
+    let result = adSsv.verifySsvQuery(rawQuery, keys);
+    if (!result.ok && result.reason === 'UNKNOWN_KEY') {
+      keys = await ssvKeyStore.get(true);
+      result = adSsv.verifySsvQuery(rawQuery, keys);
+    }
+    if (!result.ok) {
+      console.warn(`[📺 SSV] reddedildi: ${result.reason}`);
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    // Konsoldaki "Doğrula" testi custom_data göndermez; yine de 200 dön.
+    if (result.token) await adTokenLedger.record(result);
+    res.writeHead(200);
+    res.end();
+  } catch (err) {
+    console.warn(`[📺 SSV] hata: ${err.message}`);
+    res.writeHead(500);
+    res.end();
+  }
+}
+
+/**
+ * Ödülden önce reklamın gerçekten izlendiğini kontrol eder.
+ * AD_SSV_MODE=log (varsayılan): yalnızca kaydeder. enforce: doğrulanmazsa reddeder.
+ */
+async function checkAdToken(uid, token, purpose) {
+  if (!adSsv || !adTokenLedger) return;
+  const mode = adSsv.ssvMode();
+  if (mode === 'off') return;
+  const run = adSsv.waitForConsume(adTokenLedger, token, uid, purpose)
+    .catch((err) => `ERROR:${err.message}`);
+  if (mode === 'log') {
+    run.then((status) => {
+      console.log(`[📺 SSV] ${purpose} ${uid.slice(0, 6)} → ${status}`);
+    });
+    return;
+  }
+  const status = await run;
+  console.log(`[📺 SSV] ${purpose} ${uid.slice(0, 6)} → ${status}`);
+  if (status !== 'OK') throw new Error('AD_NOT_VERIFIED');
+}
+
 async function handleAdHttp(req, res, path) {
   let uid;
   try {
@@ -1385,25 +1470,31 @@ async function handleAdHttp(req, res, path) {
       return;
     }
 
+    const body = req.method === 'POST' ? await readJsonBody(req).catch(() => ({})) : {};
+    const adToken = typeof body?.adToken === 'string' ? body.adToken : null;
+
     if (path === '/chest-reward') {
+      await checkAdToken(uid, adToken, 'sandik');
       const chest = await claimChestReward(uid);
       sendJson(res, 200, { ok: true, ...chest });
       return;
     }
 
     if (path === '/daily-login') {
-      const body = await readJsonBody(req).catch(() => ({}));
       const doubled = body?.doubled === true;
+      if (doubled) await checkAdToken(uid, adToken, 'giris_2kat');
       sendJson(res, 200, { ok: true, ...(await claimDailyLogin(uid, { doubled })) });
       return;
     }
 
     if (path === '/match-bonus') {
-      const { roomId } = await readJsonBody(req);
+      const { roomId } = body || {};
+      await checkAdToken(uid, adToken, 'mac_bonus');
       sendJson(res, 200, { ok: true, ...(await claimMatchBonus(uid, roomId)) });
       return;
     }
 
+    await checkAdToken(uid, adToken, 'altin');
     const result = await claimAdGoldReward(uid);
     sendJson(res, 200, { ok: true, ...result });
   } catch (err) {
@@ -1681,6 +1772,16 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (path === '/admob-ssv' && req.method === 'GET') {
+    if (adSsv) {
+      handleAdSsvCallback(req, res);
+    } else {
+      res.writeHead(503);
+      res.end();
+    }
+    return;
+  }
+
   if (path === '/ad-offer' && req.method === 'GET') {
     handleAdHttp(req, res, path);
     return;
@@ -1726,6 +1827,19 @@ const friendsSeriesSessions = new Map();
 const openSeriesByUid = new Map(); // maç sonu ekranındaki oyuncu -> pairKey
 const memoryFriendRequests = new Map();
 const pendingDisconnectTimers = new Map();
+// Bağlantısı kopukken biten maçın sonucu (geri bağlanınca gösterilir).
+const RECENT_GAME_OVER_MS = 3 * 60 * 1000;
+const recentGameOverByUid = new Map();
+function rememberGameOver(uid, payload) {
+  if (!uid) return;
+  const now = Date.now();
+  if (recentGameOverByUid.size > 2000) {
+    for (const [key, entry] of recentGameOverByUid) {
+      if (now - entry.at >= RECENT_GAME_OVER_MS) recentGameOverByUid.delete(key);
+    }
+  }
+  recentGameOverByUid.set(uid, { payload, at: now });
+}
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Cardzy Oyun Sunucusu ${PORT} portunda çalışıyor...`);
@@ -1904,7 +2018,8 @@ function ensureDeckHasCards(room) {
     room.deck = shuffleArray([...room.discardPile]);
     room.discardPile = [topCard];
   } else {
-    room.deck = createFullDeck(room.rules, room.cardsV2 === true);
+    // Kartlar tükendi: yalnızca sayı kartı ekle ki joker/+1/+2 çoğalmasın.
+    room.deck = createFullDeck(room.rules, false).filter((c) => c.type === 'NUMBER');
   }
 }
 
@@ -2462,7 +2577,7 @@ async function finishMatch(room, winnerId, reason) {
       ? seriesWinsForUid(seriesSession, opp.uid, seriesSession.ownerUid)
       : 0;
 
-    safeSend(me.ws, {
+    const gameOverPayload = {
       type: 'GAME_OVER',
       roomId: room.roomId,
       seriesId: seriesSession?.seriesId || room.privateRoomId || room.roomId,
@@ -2488,7 +2603,9 @@ async function finishMatch(room, winnerId, reason) {
         : null,
       leagues: LEAGUES,
       leavePenalty: pid === leaverId ? leavePenalty : null,
-    });
+    };
+    safeSend(me.ws, gameOverPayload);
+    if (me.uid && !me.isBot) rememberGameOver(me.uid, gameOverPayload);
 
     if (me.ws) {
       me.ws.roomId = null;
@@ -2841,7 +2958,18 @@ wss.on('connection', (ws) => {
           rebindPlayerSocket(ws, ws.uid, false);
           room = rooms.get(ws.roomId);
         }
-        if (room) broadcastRoomState(room, { kind: 'SYNC' });
+        if (room) {
+          broadcastRoomState(room, { kind: 'SYNC' });
+        } else if (ws.uid && data.roomId) {
+          // Bağlantı koptuğu sırada biten maçın sonucunu yeniden gönder.
+          const recent = recentGameOverByUid.get(ws.uid);
+          if (recent && recent.payload.roomId === String(data.roomId)
+              && Date.now() - recent.at < RECENT_GAME_OVER_MS) {
+            safeSend(ws, recent.payload);
+          } else {
+            safeSend(ws, { type: 'NO_ACTIVE_ROOM', roomId: String(data.roomId) });
+          }
+        }
         break;
       }
 
@@ -3956,10 +4084,12 @@ function createMatchRoom(p1, p2, privateConfig = null) {
   const roomId = randomUUID().slice(0, 8);
   const firstPlayer = Math.random() < 0.5 ? p1 : p2;
   const now = Date.now();
-  const durationMinutes = privateConfig?.duration || 3;
-  const matchDurationMs = privateConfig ? durationMinutes * 60 * 1000 : MATCH_DURATION_MS;
-  const endsAt = now + matchDurationMs + INTRO_DELAY_MS;
   const cardsV2 = supportsCardsV2(p1.ws) && supportsCardsV2(p2.ws);
+  // Yeni kurallarda maç uzadı: eşleşme maçı 4 dk (eski sürümler 3 dk görür).
+  const durationMinutes = privateConfig?.duration || (cardsV2 ? MATCH_DURATION_V2_MIN : 3);
+  const matchDurationMs = privateConfig ? durationMinutes * 60 * 1000
+    : (cardsV2 ? MATCH_DURATION_V2_MIN * 60 * 1000 : MATCH_DURATION_MS);
+  const endsAt = now + matchDurationMs + INTRO_DELAY_MS;
   const deck = createFullDeck(privateConfig?.rules || null, cardsV2);
 
   const p1Slots = createInitialSlots(deck);
@@ -4446,13 +4576,13 @@ function handleGameAction(ws, data) {
       }
 
       if (targetSlot.card) {
+        // Kapanan kart desteye döner, yuvaya desteden yeni bir sayı kartı
+        // girer (aynı kart hem yuvada hem destede kalmasın).
         room.deck.push(targetSlot.card);
         shuffleArray(room.deck);
-        if (room.cardsV2) {
-          const freshIdx = room.deck.findIndex((c) => c && c.type === 'NUMBER');
-          if (freshIdx !== -1) {
-            [targetSlot.card] = room.deck.splice(freshIdx, 1);
-          }
+        const freshIdx = room.deck.findIndex((c) => c && c.type === 'NUMBER');
+        if (freshIdx !== -1) {
+          [targetSlot.card] = room.deck.splice(freshIdx, 1);
         }
       }
 

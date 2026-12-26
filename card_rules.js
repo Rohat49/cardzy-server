@@ -10,6 +10,8 @@
 // - Çekiş tamamen ayarlı değildir: şans esastır, geride kalan ve uzun süredir
 //   kart oturtamayan oyuncu biraz desteklenir; maç süre bitmeden sonuçlansın
 //   diye zaman ilerledikçe isabet artar.
+// - KARIŞTIR: rakibin sakladığı özel kartlar desteye karışır; rakipte özel
+//   kart yoksa rakibin açık bir kartı kapanır. Sonra bir kart daha çekilir.
 // - Destede 6 joker, 1 KARIŞTIR, 2 adet +1 ve 2 adet +2 var (maç boyunca).
 //   Kimse maça elinde özel kartla başlamaz; kullanılan özel kart desteye
 //   dönmez.
@@ -275,7 +277,28 @@ function applyShuffle(room, opponent, usedCard, shuffleArray) {
   return removed.length;
 }
 
+/**
+ * KARIŞTIR yedek etkisi: rakibin elinde özel kart yoksa rakibin açık
+ * kartlarından rastgele biri kapanır; kart desteye karışır, yuvaya desteden
+ * yeni bir sayı kartı girer. Kapanan yuvanın numarasını, yoksa -1 döner.
+ */
+function closeRandomOpenSlot(room, opponent, shuffleArray, rng = Math.random) {
+  const open = (opponent && Array.isArray(opponent.slots) ? opponent.slots : [])
+    .filter((s) => s && s.revealed);
+  if (!open.length) return -1;
+  const slot = open[Math.floor(rng() * open.length)];
+  if (slot.card) {
+    room.deck.push(slot.card);
+    shuffleArray(room.deck);
+    const fresh = room.deck.findIndex((c) => c && c.type === 'NUMBER');
+    if (fresh !== -1) [slot.card] = room.deck.splice(fresh, 1);
+  }
+  slot.revealed = false;
+  return slot.slotIndex;
+}
+
 module.exports = {
+  closeRandomOpenSlot,
   SLOT_COUNT,
   JOKER_COUNT,
   SHUFFLE_COUNT,

@@ -723,6 +723,34 @@ async function claimWeeklyLeagueReward(uid) {
   });
 }
 
+/** Masaya göre maç sonucu (eski economy.js ile de çalışır). */
+function stakeOutcome(room, result, data) {
+  if (economy.settleStake && economy.stakeFor) {
+    return economy.settleStake(result, { coin: data?.coin, diamond: data?.diamond }, economy.stakeFor(room?.stake));
+  }
+  return economy.coinsForResult(result, Math.max(0, Number(data?.coin) || 0));
+}
+
+/** Elmas masasında elmas da yazılır. */
+function stakeBalanceUpdate(outcome) {
+  const update = { coin: outcome.currentCoins };
+  if (outcome.stakeCurrency === 'diamond') update.diamond = outcome.currentDiamonds;
+  return update;
+}
+
+/** Maç sonu ekranına giden masa bilgisi. */
+function stakeSummary(outcome) {
+  if (!outcome.stakeId) return {};
+  return {
+    stakeId: outcome.stakeId,
+    stakeCurrency: outcome.stakeCurrency,
+    currentDiamonds: outcome.currentDiamonds,
+    diamondDelta: outcome.diamondDelta,
+    diamondsEarned: outcome.diamondsEarned,
+    diamondsLost: outcome.diamondsLost,
+  };
+}
+
 async function settleMatch(room, winnerId, reason) {
   if (Object.values(room.players).some((p) => p.isBot)) {
     return settleBotMatch(room, winnerId, reason);
@@ -750,9 +778,9 @@ async function settleMatch(room, winnerId, reason) {
         opponentRating: entry.opponent.playerSkillRating,
         abandoned: isAbandoned,
       });
-      const coinOutcome = economy.coinsForResult(entry.result, beforeCoins);
+      const coinOutcome = stakeOutcome(room, entry.result, profile);
       const { currentCoins } = coinOutcome;
-      Object.assign(profile, stats, { coin: currentCoins });
+      Object.assign(profile, stats, stakeBalanceUpdate(coinOutcome));
       profile.leagueScore = calculateLeagueScore(profile);
       memoryUserStore.set(entry.player.uid, profile);
       byUid[entry.player.uid] = {
@@ -798,7 +826,7 @@ async function settleMatch(room, winnerId, reason) {
       const beforeScore = calculateLeagueScore(data);
       const oldStreak = Math.max(0, Number(data.winStreak) || 0);
       const nextStreak = result === 'WIN' ? oldStreak + 1 : 0;
-      const coinOutcome = economy.coinsForResult(result, beforeCoins);
+      const coinOutcome = stakeOutcome(room, result, data);
       const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
       const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && result === 'LOSS';
       const stats = intelligence.recordMatch(data, {
@@ -818,7 +846,7 @@ async function settleMatch(room, winnerId, reason) {
       const newRank = calculateBracketRank(nextScore, leagueCfg, true);
       const payload = {
         ...stats,
-        coin: currentCoins,
+        ...stakeBalanceUpdate(coinOutcome),
         leagueScore: nextScore,
         leagueTier: data.leagueTier || 'BRONZE',
         lastMatchAt: ServerTimestamp(),
@@ -859,6 +887,7 @@ async function settleMatch(room, winnerId, reason) {
           netGoldDelta,
           goldEarned,
           goldLost,
+          ...stakeSummary(coinOutcome),
           completedThreeStreak: false,
           winStreak: nextStreak,
           playerSkillRating: stats.playerSkillRating,
@@ -917,8 +946,8 @@ async function settleBotMatch(room, winnerId, reason) {
       opponentRating: bot.player.playerSkillRating,
       abandoned: isAbandoned,
     });
-    const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
-    Object.assign(profile, stats, { coin: coinOutcome.currentCoins });
+    const coinOutcome = stakeOutcome(room, humanResult, profile);
+    Object.assign(profile, stats, stakeBalanceUpdate(coinOutcome));
     profile.leagueScore = calculateLeagueScore(profile);
     memoryUserStore.set(humanUid, profile);
     botSystem.recordMatchResult(bot.player, botResult);
@@ -955,7 +984,7 @@ async function settleBotMatch(room, winnerId, reason) {
     const beforeScore = calculateLeagueScore(data);
     const oldStreak = Math.max(0, Number(data.winStreak) || 0);
     const nextStreak = humanResult === 'WIN' ? oldStreak + 1 : 0;
-    const coinOutcome = economy.coinsForResult(humanResult, beforeCoins);
+    const coinOutcome = stakeOutcome(room, humanResult, data);
     const { currentCoins, netGoldDelta, goldEarned, goldLost } = coinOutcome;
     const isAbandoned = (reason === 'OPPONENT_LEFT' || reason === 'PLAYER_FORFEITED') && humanResult === 'LOSS';
     const stats = intelligence.recordMatch(data, {
@@ -975,7 +1004,7 @@ async function settleBotMatch(room, winnerId, reason) {
     const newRank = calculateBracketRank(nextScore, leagueCfg, true);
     const payload = {
       ...stats,
-      coin: currentCoins,
+      ...stakeBalanceUpdate(coinOutcome),
       leagueScore: nextScore,
       leagueTier: data.leagueTier || 'BRONZE',
       lastMatchAt: ServerTimestamp(),
@@ -1016,6 +1045,7 @@ async function settleBotMatch(room, winnerId, reason) {
       netGoldDelta,
       goldEarned,
       goldLost,
+      ...stakeSummary(coinOutcome),
       completedThreeStreak: false,
       winStreak: nextStreak,
       playerSkillRating: stats.playerSkillRating,
@@ -1455,6 +1485,23 @@ async function claimMatchBonus(uid, roomId) {
     if (ledger.bonusByUid?.[uid] !== undefined) throw new Error('MATCH_BONUS_CLAIMED');
     if (Date.now() - (ledger.settledAt?.toMillis?.() || 0) > MATCH_BONUS_WINDOW_MS) {
       throw new Error('MATCH_BONUS_UNAVAILABLE');
+    }
+
+    // Elmas masası: kazanana kazancı kadar elmas, kaybedene kaybının yarısı.
+    if (result.stakeCurrency === 'diamond') {
+      const dEarned = Math.max(0, Number(result.diamondsEarned) || 0);
+      const dLost = Math.max(0, Number(result.diamondsLost) || 0);
+      const dReward = dEarned || Math.ceil(dLost / 2);
+      if (dReward <= 0) throw new Error('MATCH_BONUS_UNAVAILABLE');
+      const nextDiamonds = Math.max(0, Number(data.diamond) || 0) + dReward;
+      tx.set(userRef, { diamond: nextDiamonds }, { merge: true });
+      tx.set(ledgerRef, { bonusByUid: { [uid]: dReward } }, { merge: true });
+      return {
+        reward: dReward,
+        currency: 'diamond',
+        currentDiamonds: nextDiamonds,
+        currentCoins: Math.max(0, Number(data.coin) || 0),
+      };
     }
 
     const earned = Math.max(0, Number(result.goldEarned) || 0);
@@ -4193,12 +4240,26 @@ async function handleFindMatch(ws, request) {
     ws.playerName = playerName;
     ws.avatar = profile.avatar || null;
 
-    if (!economy.canEnterMatch(profile.coin)) {
+    // Masa: yeni uygulama seçtiği masayı gönderir, eski uygulama göndermez.
+    const stake = economy.stakeFor ? economy.stakeFor(request?.stake) : null;
+    if (stake && stake.currency === 'diamond' && !economy.canEnterStake(profile, stake)) {
+      safeSend(ws, {
+        type: 'INSUFFICIENT_DIAMONDS',
+        requiredDiamonds: stake.minBalance,
+        currentDiamonds: profile.diamond,
+        stake: stake.id,
+        message: `Bu masa için en az ${stake.minBalance} elmas gerekiyor.`,
+      });
+      return;
+    }
+    if (stake ? !economy.canEnterStake(profile, stake) : !economy.canEnterMatch(profile.coin)) {
+      const required = stake ? stake.minBalance : MINIMUM_MATCH_BALANCE;
       safeSend(ws, {
         type: 'INSUFFICIENT_COINS',
-        requiredCoins: MINIMUM_MATCH_BALANCE,
+        requiredCoins: required,
         currentCoins: profile.coin,
-        message: 'Klasik mod için en az 100 Altın gerekiyor.',
+        stake: stake ? stake.id : 'legacy',
+        message: `Bu masa için en az ${required} Altın gerekiyor.`,
       });
       return;
     }
@@ -4227,7 +4288,10 @@ async function handleFindMatch(ws, request) {
 
     if (ws.readyState !== WebSocket.OPEN) return;
 
-    const queueEntry = { ws, playerName, uid: ws.uid, profile, queuedAt: Date.now() };
+    const queueEntry = {
+      ws, playerName, uid: ws.uid, profile, queuedAt: Date.now(),
+      stake: stake ? stake.id : 'legacy',
+    };
     matchmakingQueue.push(queueEntry);
     botSystem.scheduleFallback(queueEntry);
     safeSend(ws, {
@@ -4363,6 +4427,8 @@ function createMatchRoom(p1, p2, privateConfig = null) {
   }, matchDurationMs + INTRO_DELAY_MS);
 
   scheduleTurnTimer(roomState, INTRO_DELAY_MS);
+
+  roomState.stake = privateConfig ? null : (p1.stake || 'legacy');
 
   // Adalet ayarı: yalnızca online maçta (arkadaş maçında kapalı).
   if (!privateConfig && cardsV2 && cardRules && cardRules.assignFairness) {

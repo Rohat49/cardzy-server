@@ -290,7 +290,12 @@ function createBotSystem(ctx) {
     const losses = Math.max(0, Number(humanProfile?.consecutiveLosses) || 0);
     const wins = Math.max(0, Number(humanProfile?.consecutiveWins) || 0);
     const adjust = clamp(wins * 0.04, 0, 0.12) - clamp(losses * 0.05, 0, 0.15);
-    const skill = clamp((Number(bot.botSkill) || 0.4) + adjust, 0.05, 0.95);
+    // Yeni oyuncu (ilk 3 maç) ya da 3 kayıp serisi: bot zayıf oynar.
+    const matches = Math.max(0, Number(humanProfile?.totalMatches) || 0);
+    const mustWin = matches < 3 || losses >= 3;
+    const skill = mustWin
+      ? 0.08
+      : clamp((Number(bot.botSkill) || 0.4) + adjust, 0.05, 0.95);
     return {
       skill,
       speed: clamp((Number(bot.botSpeed) || 1) * (1.3 - skill * 0.4), 0.7, 1.4),

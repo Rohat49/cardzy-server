@@ -140,6 +140,17 @@ test('shuffle comes from the deck exactly once, early in the match', () => {
   }
 });
 
+test('shuffle fallback closes one open opponent card and refills it from the deck', () => {
+  const room = { deck: [num(5), num(6)] };
+  const opp = { slots: [{ slotIndex: 1, revealed: false, card: num(1) }, { slotIndex: 2, revealed: true, card: num(2) }] };
+  const idx = rules.closeRandomOpenSlot(room, opp, (a) => a, () => 0);
+  assert.equal(idx, 2);
+  assert.equal(opp.slots[1].revealed, false);
+  assert.equal(room.deck.length, 2);
+  assert.ok(room.deck.some((c) => c.value === 2));
+  assert.equal(rules.closeRandomOpenSlot(room, opp, (a) => a), -1);
+});
+
 test('hot turns are occasional', () => {
   assert.equal(rules.rollHotTurn(() => 0.1), true);
   assert.equal(rules.rollHotTurn(() => 0.9), false);

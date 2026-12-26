@@ -2185,7 +2185,7 @@ function drawRandomCard(room, player = null) {
     }
     const progress = matchTimeProgress(room);
     // +1/+2 iki oyuncuya eşit: payını almamış oyuncuya ara sıra verilir.
-    if (room.fairness && cardRules.owedFlipIndex) {
+    if (room.fairness && cardRules.owedFlipIndex && player.drawsMade > 0) {
       const fi = cardRules.owedFlipIndex(room.deck, player, oppOpen, progress, Math.random);
       if (fi >= 0) {
         const [flip] = room.deck.splice(fi, 1);
@@ -2204,7 +2204,10 @@ function drawRandomCard(room, player = null) {
       edge: Number(player.luckEdge) || 0,
       mustWin: Boolean(player.mustWin),
       againstMustWin: Boolean(player.againstMustWin),
+      natural: cardRules.naturalOdds ? cardRules.naturalOdds(room.deck, player) : 0.5,
+      firstDraw: !(player.drawsMade > 0),
     });
+    player.drawsMade = (Number(player.drawsMade) || 0) + 1;
     const idx = cardRules.pickDrawIndex(
       room.deck,
       player,

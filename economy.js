@@ -14,10 +14,11 @@ const LEGACY_STAKE = Object.freeze({
   id: 'legacy', currency: 'coin', win: WIN_REWARD, loss: LOSS_PENALTY, minBalance: MINIMUM_MATCH_BALANCE,
 });
 const STAKES = Object.freeze({
-  c100: Object.freeze({ id: 'c100', currency: 'coin', win: 100, loss: 100, minBalance: 100 }),
+  c100: Object.freeze({ id: 'c100', currency: 'coin', win: 180, loss: 100, minBalance: 100 }),
   c300: Object.freeze({ id: 'c300', currency: 'coin', win: 350, loss: 300, minBalance: 300 }),
   c500: Object.freeze({ id: 'c500', currency: 'coin', win: 550, loss: 500, minBalance: 500 }),
   d5: Object.freeze({ id: 'd5', currency: 'diamond', win: 10, loss: 5, minBalance: 5 }),
+  d10: Object.freeze({ id: 'd10', currency: 'diamond', win: 20, loss: 10, minBalance: 10 }),
 });
 
 function stakeFor(id) {

@@ -151,6 +151,47 @@ test('shuffle fallback closes one open opponent card and refills it from the dec
   assert.equal(rules.closeRandomOpenSlot(room, opp, (a) => a), -1);
 });
 
+test('fairness: new players and 3-loss streaks must win; losses raise luck', () => {
+  const vet = { totalMatches: 50, consecutiveLosses: 0, startingCoins: 500 };
+  const fresh = { totalMatches: 1, consecutiveLosses: 0, startingCoins: 500 };
+  rules.assignFairness(fresh, vet);
+  assert.equal(fresh.mustWin, true);
+  assert.equal(vet.againstMustWin, true);
+  assert.ok(fresh.luckEdge > 0.9 && vet.luckEdge < -0.9);
+  const l3 = { totalMatches: 40, consecutiveLosses: 3 };
+  const v2 = { totalMatches: 40, consecutiveLosses: 0 };
+  rules.assignFairness(l3, v2);
+  assert.equal(l3.mustWin, true);
+  const bot = { totalMatches: 0, ws: { isBot: true } };
+  assert.equal(rules.fairnessNeed(bot), 0);
+  assert.ok(rules.fairnessNeed({ totalMatches: 40, consecutiveLosses: 2 }) > rules.fairnessNeed({ totalMatches: 40, consecutiveLosses: 1 }));
+  const a = { totalMatches: 10, consecutiveLosses: 1 }, b = { totalMatches: 10, consecutiveLosses: 1 };
+  rules.assignFairness(a, b);
+  assert.equal(a.mustWin, false);
+  assert.ok(Math.abs(a.luckEdge) < 0.01);
+  const rich = { totalMatches: 10, startingCoins: 20000 }, poor = { totalMatches: 10, startingCoins: 300 };
+  rules.assignFairness(rich, poor);
+  assert.ok(rich.luckEdge < 0 && poor.luckEdge > 0);
+  assert.ok(rules.drawOdds({ edge: 0.3 }) > rules.drawOdds({}));
+  assert.ok(rules.drawOdds({ closedCount: 2, againstMustWin: true }) < 0.1);
+  assert.equal(rules.chainOdds(1, { againstMustWin: true, closedCount: 2 }), 0);
+});
+
+test('fairness: +1 and +2 are shared one each per player', () => {
+  const p = { flipsReceived: {} };
+  const plus1 = { type: 'PLUS_ONE' };
+  assert.equal(rules.specialAllowed(p, plus1), true);
+  rules.noteDrawn(p, plus1);
+  assert.equal(rules.specialAllowed(p, plus1), false);
+  assert.equal(rules.specialAllowed(p, { type: 'PLUS_TWO' }), true);
+  const deck = [num(1), plus1, { type: 'PLUS_TWO' }];
+  const idx = rules.owedFlipIndex(deck, p, 3, 1, () => 0);
+  assert.equal(deck[idx].type, 'PLUS_TWO');
+  assert.equal(rules.owedFlipIndex(deck, p, 0, 1, () => 0), -1);
+  const botAgainst = { ws: { isBot: true }, againstMustWin: true, flipsReceived: {} };
+  assert.equal(rules.specialAllowed(botAgainst, plus1), false);
+});
+
 test('hot turns are occasional', () => {
   assert.equal(rules.rollHotTurn(() => 0.1), true);
   assert.equal(rules.rollHotTurn(() => 0.9), false);

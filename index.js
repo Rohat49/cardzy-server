@@ -2338,6 +2338,18 @@ function broadcastRoomState(room, eventMeta = null) {
   const turnRemainingMs = Math.max(0, (room.turnEndsAt || now) - now);
   const playerIds = Object.keys(room.players);
 
+  // Özel kartlar (joker, KARIŞTIR, +1, +2) gizlidir: rakip ne çektiğini ve
+  // elinde ne sakladığını görmez; yalnızca kullanınca etkisini görür.
+  const isSecretCard = (c) => Boolean(c && c.type !== 'NUMBER');
+  const SECRET_EVENTS = new Set(['CARD_DRAWN', 'SPECIAL_KEPT', 'TURN_TIMEOUT']);
+  const eventFor = (pid) => {
+    if (!eventMeta || String(eventMeta.actorId) === String(pid)) return eventMeta;
+    if (SECRET_EVENTS.has(eventMeta.kind) && isSecretCard(eventMeta.card)) {
+      return { ...eventMeta, card: null, hiddenSpecial: true };
+    }
+    return eventMeta;
+  };
+
   playerIds.forEach((pid) => {
     const me = room.players[pid];
     const oppId = playerIds.find((id) => id !== pid);
@@ -2388,16 +2400,18 @@ function broadcastRoomState(room, eventMeta = null) {
         avatar: opp.avatar || null,
         profileFrame: opp.profileFrame || 'default',
         countryFlag: opp.countryFlag || null,
-        heldCard: opp.heldCard,
+        heldCard: isSecretCard(opp.heldCard) ? null : opp.heldCard,
+        heldHidden: isSecretCard(opp.heldCard),
 
-        savedSpecialCards: opp.savedSpecialCards || [],
+        savedSpecialCards: [],
+        savedSpecialCount: (opp.savedSpecialCards || []).length,
         hasCarryCard: Boolean(opp.carryCard),
         chainLimit: room.cardsV2 && cardRules ? cardRules.chainLimitFor(opp) : 0,
         pendingFlipCount: opp.pendingFlipCount || 0,
         openCount: opp.slots.filter((s) => s.revealed).length,
         slots: sanitizeSlots(opp.slots),
       },
-      event: eventMeta,
+      event: eventFor(pid),
     });
   });
 
@@ -4651,6 +4665,10 @@ function handleGameAction(ws, data) {
         player.specialFromHeld = false;
         player.pendingFlipCount = 0;
         const removedCount = cardRules.applyShuffle(room, opponent, card, shuffleArray);
+        // Rakipte özel kart yoksa rakibin açık bir kartı kapanır.
+        const closedSlotIndex = removedCount === 0 && cardRules.closeRandomOpenSlot
+          ? cardRules.closeRandomOpenSlot(room, opponent, shuffleArray, Math.random)
+          : -1;
         scheduleTurnTimer(room, 0);
         broadcastRoomState(room, {
           kind: 'SHUFFLE_USED',
@@ -4658,6 +4676,7 @@ function handleGameAction(ws, data) {
           targetPlayerId: opponentId,
           card,
           removedCount,
+          closedSlotIndex,
         });
         break;
       }

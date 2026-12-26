@@ -84,13 +84,15 @@ function startingSpecials() {
  * KARIŞTIR'ın çekileceği an geldiyse destedeki yerini döner, yoksa -1.
  * Maç başına yalnızca bir kez döner (room.shuffleDealt).
  */
-function shuffleDrawIndex(room, rng = Math.random) {
+function shuffleDrawIndex(room, rng = Math.random, eligible = true) {
   if (!room || room.shuffleDealt || !Array.isArray(room.deck)) return -1;
   room.v2Draws = (Number(room.v2Draws) || 0) + 1;
   if (room.shuffleAtDraw == null) {
     room.shuffleAtDraw = SHUFFLE_MIN_DRAW + Math.floor(rng() * SHUFFLE_DRAW_SPREAD);
   }
   if (room.v2Draws < room.shuffleAtDraw) return -1;
+  // Zamanı geldi ama bu oyuncunun sırası değil: diğer oyuncunun çekişini bekler.
+  if (!eligible) return -1;
   room.shuffleDealt = true;
   return room.deck.findIndex(isShuffleCard);
 }
@@ -98,6 +100,90 @@ function shuffleDrawIndex(room, rng = Math.random) {
 /** Bu tur şanslı tur mu? (oyun ara sıra hızlansın) */
 function rollHotTurn(rng = Math.random) {
   return rng() < HOT_TURN_RATE;
+}
+
+// ---------------------------------------------------------------------------
+// ADALET AYARI (yalnızca online maç; arkadaş maçında kapalı)
+// ---------------------------------------------------------------------------
+// - Yeni oyuncu ilk 3 online maçını kazanır.
+// - Kimse üst üste 4 maç kaybetmez: 3 kayıptan sonraki maç kazanılır.
+// - Her kayıpta bir sonraki maçta şans artar (1 kayıp +, 2 kayıp ++).
+// - Altını çok daha fazla olan oyuncunun şansı biraz düşer.
+// - +1 ve +2 iki oyuncuya eşit dağılır (her birine 1'er tane); tek KARIŞTIR
+//   şansı daha az olana (ya da eşitse çekene) gelir.
+
+const NEW_PLAYER_WIN_MATCHES = 3;
+const MAX_LOSS_STREAK = 3;
+const FLIP_SHARE_PER_PLAYER = 1; // her oyuncuya 1 adet +1 ve 1 adet +2
+
+/** Oyuncunun bu maçtaki şans ihtiyacı (0 = normal, 1 = kazanmalı). */
+function fairnessNeed(p) {
+  if (!p || p.isBot || (p.ws && p.ws.isBot)) return 0;
+  const matches = Math.max(0, Number(p.totalMatches) || 0);
+  const losses = Math.max(0, Number(p.consecutiveLosses) || 0);
+  if (matches < NEW_PLAYER_WIN_MATCHES || losses >= MAX_LOSS_STREAK) return 1;
+  if (losses === 2) return 0.3;
+  if (losses === 1) return 0.15;
+  return 0;
+}
+
+/** Altın farkı: çok zengin olana küçük fren, fakir olana küçük destek. */
+function coinEdge(myCoins, oppCoins) {
+  const ratio = Math.log2((Math.max(0, Number(myCoins) || 0) + 200) / (Math.max(0, Number(oppCoins) || 0) + 200));
+  return -0.04 * Math.max(-1, Math.min(1, ratio / 2));
+}
+
+/**
+ * Maç başında iki oyuncunun şans ayarını yazar:
+ * luckEdge (−1..1), mustWin (kazanmalı), againstMustWin (rakibi kazanmalı).
+ */
+function assignFairness(a, b) {
+  if (!a || !b) return;
+  const na = fairnessNeed(a);
+  const nb = fairnessNeed(b);
+  const ca = Number(a.startingCoins ?? a.coin) || 0;
+  const cb = Number(b.startingCoins ?? b.coin) || 0;
+  const clamp = (x) => Math.max(-1, Math.min(1, x));
+  a.mustWin = na >= 1 && nb < 1;
+  b.mustWin = nb >= 1 && na < 1;
+  a.againstMustWin = b.mustWin;
+  b.againstMustWin = a.mustWin;
+  a.luckEdge = clamp(na - nb + coinEdge(ca, cb));
+  b.luckEdge = clamp(nb - na + coinEdge(cb, ca));
+  a.flipsReceived = {};
+  b.flipsReceived = {};
+}
+
+/** Bu oyuncu bu özel kartı çekebilir mi? (+1/+2 eşit paylaşım) */
+function specialAllowed(player, card) {
+  if (!player || !card || !isFlipCard(card)) return true;
+  if (player.againstMustWin && (player.isBot || (player.ws && player.ws.isBot))) return false;
+  const got = (player.flipsReceived && player.flipsReceived[card.type]) || 0;
+  return got < FLIP_SHARE_PER_PLAYER;
+}
+
+/**
+ * Payını henüz almamış oyuncuya +1/+2 verilir (az karavana çeken oyuncu da
+ * özel kart alsın). Rakibin açık kartı yokken verilmez. Destedeki yerini,
+ * yoksa -1 döner.
+ */
+function owedFlipIndex(deck, player, oppOpen, timeProgress = 0, rng = Math.random) {
+  if (!Array.isArray(deck) || !player || player.againstMustWin) return -1;
+  if (oppOpen < 2) return -1;
+  const t = Math.min(1, Math.max(0, timeProgress));
+  if (rng() >= 0.1 + t * 0.3) return -1;
+  const owed = [];
+  for (let i = 0; i < deck.length; i++) {
+    if (isFlipCard(deck[i]) && specialAllowed(player, deck[i])) owed.push(i);
+  }
+  return owed.length ? owed[Math.floor(rng() * owed.length)] : -1;
+}
+
+/** Çekilen özel kartı oyuncunun payına yazar. */
+function noteDrawn(player, card) {
+  if (!player || !card || !isFlipCard(card)) return;
+  if (!player.flipsReceived) player.flipsReceived = {};
+  player.flipsReceived[card.type] = (player.flipsReceived[card.type] || 0) + 1;
 }
 
 /** Usta oyuncu: çok maç oynamış ve yüksek beceri puanlı. */
@@ -128,9 +214,23 @@ function isUsefulCard(player, card) {
  * Desteden çekilen kartın işe yarama ihtimali.
  * timeProgress: maçın geçen kısmı (0–1); openDiff: rakibin açık kartı − benim.
  */
-function drawOdds({ closedCount = 8, openDiff = 0, dryStreak = 0, timeProgress = 0, hot = false } = {}) {
+function drawOdds({
+  closedCount = 8, openDiff = 0, dryStreak = 0, timeProgress = 0, hot = false,
+  edge = 0, mustWin = false, againstMustWin = false,
+} = {}) {
   if (closedCount <= 0) return 0;
+  // Rakibi kazanmalıysa: zaman desteği yok, bitişe yaklaşınca fren.
+  if (againstMustWin) {
+    if (closedCount <= 2) return 0.05;
+    let q = 0.36 + (hot ? 0.1 : 0) + Math.max(-0.1, Math.min(0.1, edge * 0.2));
+    if (openDiff > 2) q += 0.08; // çok gerideyse oyun tek taraflı olmasın
+    if (closedCount <= 4 && openDiff < 0) q -= 0.12;
+    return Math.max(0.1, Math.min(0.6, q));
+  }
   let p = 0.48;
+  // Şans ayarı: kayıp serisinde / yeni oyuncuda artar, zenginde biraz düşer.
+  p += Math.max(-0.12, Math.min(0.2, edge * 0.2));
+  if (mustWin) p += 0.12;
   if (hot) p += 0.2;
   // Geride kalana biraz destek, öndekine biraz fren (sürekli biri kazanmasın).
   if (openDiff > 0) p += Math.min(0.15, openDiff * 0.05);
@@ -149,11 +249,19 @@ function drawOdds({ closedCount = 8, openDiff = 0, dryStreak = 0, timeProgress =
  * Kart yerleşince altından açılan kartın da işe yarama ihtimali.
  * placed: bu turda yerleşen kart sayısı (1 = ilk kart yeni yerleşti).
  */
-function chainOdds(placed, { master = false, timeProgress = 0, hot = false } = {}) {
+function chainOdds(placed, {
+  master = false, timeProgress = 0, hot = false,
+  edge = 0, againstMustWin = false, closedCount = 8,
+} = {}) {
   const late = timeProgress > 0.4 ? (Math.min(1, timeProgress) - 0.4) / 0.6 : 0;
+  if (againstMustWin) {
+    if (placed >= 2 || closedCount <= 2) return 0;
+    return 0.22;
+  }
   if (placed <= 1) {
-    // 2. kart: sık; şanslı turda daha sık.
-    return Math.min(hot ? 0.75 : 0.65, 0.36 + late * 0.27 + (hot ? 0.15 : 0));
+    // 2. kart: sık; şanslı turda ve şans ayarında daha sık.
+    const bonus = Math.max(-0.06, Math.min(0.1, edge * 0.1));
+    return Math.min(hot ? 0.75 : 0.65, 0.36 + late * 0.27 + (hot ? 0.15 : 0) + bonus);
   }
   if (placed === 2) {
     // 3. kart: nadir; şanslı turda ve son dakikada biraz artar.
@@ -174,7 +282,7 @@ function missSpecialShare(timeProgress = 0) {
  * Desteden çekilecek kartın yeri. wantUseful'a uyan kartlar arasından
  * rastgele seçilir; karavanada özel kart (+1/+2/KARIŞTIR) payı sınırlıdır.
  */
-function pickDrawIndex(deck, player, wantUseful, rng = Math.random, specialShare = 0.38) {
+function pickDrawIndex(deck, player, wantUseful, rng = Math.random, specialShare = 0.38, allowSpecial = null) {
   const useful = [];
   const missNumbers = [];
   const missSpecials = [];
@@ -183,7 +291,9 @@ function pickDrawIndex(deck, player, wantUseful, rng = Math.random, specialShare
     if (!c) continue;
     if (isUsefulCard(player, c)) useful.push(i);
     else if (c.type === 'NUMBER') missNumbers.push(i);
-    else if (!isShuffleCard(c)) missSpecials.push(i); // KARIŞTIR ayrı zamanlanır
+    else if (!isShuffleCard(c) && (!allowSpecial || allowSpecial(c))) {
+      missSpecials.push(i); // KARIŞTIR ayrı zamanlanır; +1/+2 eşit paylaşılır
+    }
   }
   const any = (list) => list[Math.floor(rng() * list.length)];
   if (wantUseful && useful.length) return any(useful);
@@ -192,6 +302,10 @@ function pickDrawIndex(deck, player, wantUseful, rng = Math.random, specialShare
     if (preferSpecial && missSpecials.length) return any(missSpecials);
     if (missNumbers.length) return any(missNumbers);
     if (missSpecials.length) return any(missSpecials);
+  }
+  // Son çare: sayı kartı (izin verilmeyen özel kart gelmesin).
+  for (let i = deck.length - 1; i >= 0; i--) {
+    if (deck[i] && deck[i].type === 'NUMBER') return i;
   }
   return deck.length - 1;
 }
@@ -298,6 +412,13 @@ function closeRandomOpenSlot(room, opponent, shuffleArray, rng = Math.random) {
 }
 
 module.exports = {
+  fairnessNeed,
+  assignFairness,
+  specialAllowed,
+  owedFlipIndex,
+  noteDrawn,
+  NEW_PLAYER_WIN_MATCHES,
+  MAX_LOSS_STREAK,
   closeRandomOpenSlot,
   SLOT_COUNT,
   JOKER_COUNT,

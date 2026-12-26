@@ -127,6 +127,8 @@ function matchmakingTolerance(waitSeconds, config = {}) {
 
 function matchCompatibility(a, b, now = Date.now(), _config = {}) {
   if (a.uid && b.uid && a.uid === b.uid) return null;
+  // Yalnızca aynı masayı seçen oyuncular eşleşir.
+  if ((a.stake || 'legacy') !== (b.stake || 'legacy')) return null;
   const aRating = Number(a.profile?.playerSkillRating) || 1000;
   const bRating = Number(b.profile?.playerSkillRating) || 1000;
   const ratingGap = Math.abs(aRating - bRating);

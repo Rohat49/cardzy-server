@@ -185,11 +185,23 @@ test('fairness: +1 and +2 are shared one each per player', () => {
   assert.equal(rules.specialAllowed(p, plus1), false);
   assert.equal(rules.specialAllowed(p, { type: 'PLUS_TWO' }), true);
   const deck = [num(1), plus1, { type: 'PLUS_TWO' }];
-  const idx = rules.owedFlipIndex(deck, p, 3, 1, () => 0);
+  const idx = rules.owedFlipIndex(deck, p, 3, 0.5, () => 0);
+  assert.equal(rules.owedFlipIndex(deck, p, 3, 0.9, () => 0), -1);
   assert.equal(deck[idx].type, 'PLUS_TWO');
   assert.equal(rules.owedFlipIndex(deck, p, 0, 1, () => 0), -1);
   const botAgainst = { ws: { isBot: true }, againstMustWin: true, flipsReceived: {} };
   assert.equal(rules.specialAllowed(botAgainst, plus1), false);
+});
+
+test('natural odds: first draw always fits, deck state drives luck, long dry spells are rare', () => {
+  assert.equal(rules.drawOdds({ firstDraw: true }), 1);
+  assert.ok(rules.drawOdds({ natural: 0.75 }) > rules.drawOdds({ natural: 0.2 }));
+  assert.ok(rules.drawOdds({ natural: 0.75 }) > 0.6);
+  assert.ok(rules.drawOdds({ natural: 0.1, dryStreak: 3 }) >= 0.88);
+  const p = player([1, 2, 3, 4, 5, 6, 7]);
+  const deck = [num(8), num(9), num(1), JOKER];
+  assert.equal(rules.naturalOdds(deck, p), 0.5);
+  assert.equal(rules.naturalOdds([], p), 0.5);
 });
 
 test('hot turns are occasional', () => {

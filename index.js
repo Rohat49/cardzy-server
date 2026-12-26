@@ -2174,19 +2174,36 @@ function drawRandomCard(room, player = null) {
     const oppOpen = opp ? opp.slots.filter((s) => s.revealed).length : myOpen;
     // KARIŞTIR: maç başına bir kez, zamanı gelince desteden gelir.
     if (cardRules.shuffleDrawIndex) {
-      const si = cardRules.shuffleDrawIndex(room, Math.random);
+      // Tek KARIŞTIR şansı daha az olana (eşitse çekene) gelir.
+      const shuffleOk = !player.againstMustWin
+        && (!opp || (Number(player.luckEdge) || 0) >= (Number(opp.luckEdge) || 0) - 0.06);
+      const si = cardRules.shuffleDrawIndex(room, Math.random, shuffleOk);
       if (si >= 0) {
         const [sh] = room.deck.splice(si, 1);
         if (sh) return sh;
       }
     }
     const progress = matchTimeProgress(room);
+    // +1/+2 iki oyuncuya eşit: payını almamış oyuncuya ara sıra verilir.
+    if (room.fairness && cardRules.owedFlipIndex) {
+      const fi = cardRules.owedFlipIndex(room.deck, player, oppOpen, progress, Math.random);
+      if (fi >= 0) {
+        const [flip] = room.deck.splice(fi, 1);
+        if (flip) {
+          cardRules.noteDrawn(player, flip);
+          return flip;
+        }
+      }
+    }
     const odds = cardRules.drawOdds({
       closedCount: SLOT_COUNT - myOpen,
       openDiff: oppOpen - myOpen,
       dryStreak: Number(player.dryStreak) || 0,
       timeProgress: progress,
       hot: Boolean(player.hotTurn),
+      edge: Number(player.luckEdge) || 0,
+      mustWin: Boolean(player.mustWin),
+      againstMustWin: Boolean(player.againstMustWin),
     });
     const idx = cardRules.pickDrawIndex(
       room.deck,
@@ -2194,8 +2211,10 @@ function drawRandomCard(room, player = null) {
       Math.random() < odds,
       Math.random,
       cardRules.missSpecialShare ? cardRules.missSpecialShare(progress) : 0.38,
+      cardRules.specialAllowed ? (c) => cardRules.specialAllowed(player, c) : null,
     );
     const [picked] = room.deck.splice(idx, 1);
+    if (picked && cardRules.noteDrawn) cardRules.noteDrawn(player, picked);
     if (picked) return picked;
   }
 
@@ -4295,6 +4314,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         careerWinStreak: p1.profile.winStreak || 0,
         leagueTier: p1.profile.leagueTier || 'BRONZE',
         totalMatches: Number(p1.profile.totalMatches) || 0,
+        consecutiveLosses: Number(p1.profile.consecutiveLosses) || 0,
         heldCard: null,
         carryCard: null,
         placementsThisTurn: 0,
@@ -4320,6 +4340,7 @@ function createMatchRoom(p1, p2, privateConfig = null) {
         careerWinStreak: p2.profile.winStreak || 0,
         leagueTier: p2.profile.leagueTier || 'BRONZE',
         totalMatches: Number(p2.profile.totalMatches) || 0,
+        consecutiveLosses: Number(p2.profile.consecutiveLosses) || 0,
         heldCard: null,
         carryCard: null,
         placementsThisTurn: 0,
@@ -4339,6 +4360,13 @@ function createMatchRoom(p1, p2, privateConfig = null) {
   }, matchDurationMs + INTRO_DELAY_MS);
 
   scheduleTurnTimer(roomState, INTRO_DELAY_MS);
+
+  // Adalet ayarı: yalnızca online maçta (arkadaş maçında kapalı).
+  if (!privateConfig && cardsV2 && cardRules && cardRules.assignFairness) {
+    const [pa, pb] = Object.values(roomState.players);
+    cardRules.assignFairness(pa, pb);
+    roomState.fairness = true;
+  }
 
   p1.ws.roomId = roomId;
   p2.ws.roomId = roomId;
@@ -4864,6 +4892,9 @@ function handleGameAction(ws, data) {
           master: cardRules.isMasterPlayer(player),
           timeProgress: matchTimeProgress(room),
           hot: Boolean(player.hotTurn),
+          edge: Number(player.luckEdge) || 0,
+          againstMustWin: Boolean(player.againstMustWin),
+          closedCount: player.slots.filter((s) => !s.revealed).length,
         });
         revealedUnderneathCard = cardRules.steerRevealed(
           room.deck,

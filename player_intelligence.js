@@ -132,8 +132,15 @@ function matchCompatibility(a, b, now = Date.now(), _config = {}) {
   const ratingGap = Math.abs(aRating - bRating);
   const aWait = Math.max(0, (now - (a.queuedAt || now)) / 1000);
   const bWait = Math.max(0, (now - (b.queuedAt || now)) / 1000);
+  // Yeni oyuncu (ilk 3 maç) ya da 3 kayıp serisindeki iki oyuncu birbirine
+  // denk gelmesin: biri kaybedeceği için mümkünse başkasıyla eşleşir.
+  const mustWin = (x) => {
+    const p = x.profile || {};
+    return (Number(p.totalMatches) || 0) < 3 || (Number(p.consecutiveLosses) || 0) >= 3;
+  };
+  const bothNeed = mustWin(a) && mustWin(b) ? 600 : 0;
   return {
-    score: ratingGap - Math.min(aWait, bWait) * 0.5,
+    score: ratingGap + bothNeed - Math.min(aWait, bWait) * 0.5,
     tolerance: Infinity,
     ratingGap,
   };

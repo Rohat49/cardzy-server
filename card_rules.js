@@ -171,7 +171,8 @@ function owedFlipIndex(deck, player, oppOpen, timeProgress = 0, rng = Math.rando
   if (!Array.isArray(deck) || !player || player.againstMustWin) return -1;
   if (oppOpen < 2) return -1;
   const t = Math.min(1, Math.max(0, timeProgress));
-  if (rng() >= 0.1 + t * 0.3) return -1;
+  if (t > 0.7) return -1; // son dakikada kart kapatılıp maç uzamasın
+  if (rng() >= 0.08 + t * 0.2) return -1;
   const owed = [];
   for (let i = 0; i < deck.length; i++) {
     if (isFlipCard(deck[i]) && specialAllowed(player, deck[i])) owed.push(i);
@@ -217,32 +218,51 @@ function isUsefulCard(player, card) {
 function drawOdds({
   closedCount = 8, openDiff = 0, dryStreak = 0, timeProgress = 0, hot = false,
   edge = 0, mustWin = false, againstMustWin = false,
+  natural = 0.5, firstDraw = false,
 } = {}) {
   if (closedCount <= 0) return 0;
+  // Maçın ilk çekişi her zaman işe yarar (ilk elde karavana yok).
+  if (firstDraw) return 1;
+  // Yarısı destenin gerçek durumu (doğal şans), yarısı oyun dengesi.
+  // Böylece başta kartlar sık oturur, yuvalar doldukça doğal olarak zorlaşır.
+  const nat = Math.max(0, Math.min(1, Number(natural) || 0));
+  const dry = Math.min(0.45, Math.max(0, dryStreak) * 0.15);
   // Rakibi kazanmalıysa: zaman desteği yok, bitişe yaklaşınca fren.
   if (againstMustWin) {
     if (closedCount <= 2) return 0.05;
-    let q = 0.36 + (hot ? 0.1 : 0) + Math.max(-0.1, Math.min(0.1, edge * 0.2));
+    let q = nat * 0.5 + 0.12 + (hot ? 0.1 : 0) + dry * 0.5;
     if (openDiff > 2) q += 0.08; // çok gerideyse oyun tek taraflı olmasın
     if (closedCount <= 4 && openDiff < 0) q -= 0.12;
-    return Math.max(0.1, Math.min(0.6, q));
+    return Math.max(0.1, Math.min(0.7, q));
   }
-  let p = 0.48;
+  let p = nat * 0.5 + 0.27;
   // Şans ayarı: kayıp serisinde / yeni oyuncuda artar, zenginde biraz düşer.
   p += Math.max(-0.12, Math.min(0.2, edge * 0.2));
   if (mustWin) p += 0.12;
-  if (hot) p += 0.2;
+  if (hot) p += 0.15;
   // Geride kalana biraz destek, öndekine biraz fren (sürekli biri kazanmasın).
   if (openDiff > 0) p += Math.min(0.15, openDiff * 0.05);
   if (openDiff < 0) p -= Math.min(0.09, -openDiff * 0.03);
-  // Üst üste karavana çeken oyuncu takip edilir.
-  p += Math.min(0.24, Math.max(0, dryStreak) * 0.08);
-  if (closedCount <= 2) p += 0.05;
+  // Üst üste karavana çeken oyuncu takip edilir: 3. karavana nadir olur,
+  // 4. karavana neredeyse hiç.
+  p += dry;
+  if (dryStreak >= 3) p = Math.max(p, 0.88);
   // Maç süreden bitmesin: zaman ilerledikçe isabet artar, son dakikada çok artar.
   const t = Math.min(1, Math.max(0, timeProgress));
-  if (t > 0.2) p += ((t - 0.2) / 0.8) * 0.6;
+  if (t > 0.15) p += ((t - 0.15) / 0.85) * 0.65;
+  if (t > 0.6) p += 0.2;
   if (t > 0.75) p += 0.2;
-  return Math.max(0.18, Math.min(0.95, p));
+  // Son yuvalar doğal olarak zor gelir; oyun orada sürünmesin.
+  if (closedCount <= 3) p += 0.08;
+  return Math.max(0.15, Math.min(0.95, p));
+}
+
+/** Destedeki kartların ne kadarı bu oyuncunun işine yarar (0–1). */
+function naturalOdds(deck, player) {
+  if (!Array.isArray(deck) || !deck.length) return 0.5;
+  let useful = 0;
+  for (const c of deck) if (isUsefulCard(player, c)) useful++;
+  return useful / deck.length;
 }
 
 /**
@@ -261,7 +281,7 @@ function chainOdds(placed, {
   if (placed <= 1) {
     // 2. kart: sık; şanslı turda ve şans ayarında daha sık.
     const bonus = Math.max(-0.06, Math.min(0.1, edge * 0.1));
-    return Math.min(hot ? 0.75 : 0.65, 0.36 + late * 0.27 + (hot ? 0.15 : 0) + bonus);
+    return Math.min(hot ? 0.8 : 0.72, 0.36 + late * 0.4 + (hot ? 0.15 : 0) + bonus);
   }
   if (placed === 2) {
     // 3. kart: nadir; şanslı turda ve son dakikada biraz artar.
@@ -275,7 +295,7 @@ function chainOdds(placed, {
 function missSpecialShare(timeProgress = 0) {
   const t = Math.min(1, Math.max(0, timeProgress));
   // Destede az özel kart var; maça yayılsın diye karavanada payı düşük.
-  return t < 0.5 ? 0.25 : Math.max(0.08, 0.25 - (t - 0.5) * 0.34);
+  return t < 0.5 ? 0.22 : Math.max(0.04, 0.22 - (t - 0.5) * 0.5);
 }
 
 /**
@@ -444,6 +464,7 @@ module.exports = {
   applyShuffle,
   isUsefulCard,
   drawOdds,
+  naturalOdds,
   chainOdds,
   pickDrawIndex,
   missSpecialShare,

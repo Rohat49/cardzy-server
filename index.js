@@ -45,6 +45,14 @@ try {
   console.error(`[!] push_notifier.js yüklenemedi, bildirimler KAPALI: ${err.message}`);
 }
 
+// Günlük yeni oyuncu raporu (dailyStats/{gün}); dosya yoksa yalnızca rapor kapanır.
+let newPlayersModule = null;
+try {
+  newPlayersModule = require('./new_players');
+} catch (err) {
+  console.error(`[!] new_players.js yüklenemedi, günlük yeni oyuncu raporu KAPALI: ${err.message}`);
+}
+
 // Arkadaşını davet et (1000 + 1000 altın); dosya yoksa yalnızca davet kapanır.
 let referralModule = null;
 try {
@@ -109,6 +117,7 @@ if (!presenceModule) OUTDATED_FILES.push('presence.js');
 if (!cardRules) OUTDATED_FILES.push('card_rules.js');
 if (!adSsv) OUTDATED_FILES.push('ad_ssv.js');
 if (!dailyQuests) OUTDATED_FILES.push('daily_quests.js');
+if (!newPlayersModule) OUTDATED_FILES.push('new_players.js');
 if (OUTDATED_FILES.length) {
   console.error('[SERVER_FILES_OUTDATED]', OUTDATED_FILES.join(', '));
 }
@@ -2010,6 +2019,14 @@ const pushNotifier = createPushNotifier && getMessaging
 if (pushNotifier) {
   pushNotifier.start();
   console.log('🔔 Bildirim sistemi aktif');
+}
+
+const newPlayersReporter = newPlayersModule && db
+  ? newPlayersModule.createNewPlayersReporter({ getDb: () => db })
+  : null;
+if (newPlayersReporter) {
+  newPlayersReporter.start();
+  console.log('📈 Günlük yeni oyuncu raporu aktif (dailyStats)');
 }
 
 const referralService = referralModule

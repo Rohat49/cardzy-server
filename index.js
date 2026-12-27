@@ -2907,6 +2907,17 @@ async function handleFriendsRematchStart(ws, request) {
     return privateRoomError(ws, 'OPPONENT_OFFLINE', 'Arkadaşın şu an çevrimdışı.');
   }
 
+  // Oyunculardan biri online sırada bekliyor ya da online maçtaysa arkadaş
+  // maçını başlatma: aksi halde iki maç birbirine karışıyordu.
+  const busyOnline = [session.ownerUid, session.guestUid].some((u) =>
+    matchmakingQueue.some((e) => e.uid === u) ||
+    [...rooms.values()].some((r) => !r.isFinished && r.matchSource !== 'friends' &&
+      Object.values(r.players).some((p) => p?.uid === u)),
+  );
+  if (busyOnline) {
+    return privateRoomError(ws, 'ALREADY_IN_MATCH', 'Oyunculardan biri zaten bir maçta.');
+  }
+
   for (const activeRoom of [...rooms.values()]) {
     if (activeRoom.isFinished) continue;
     const hasOwner = Object.values(activeRoom.players).some((p) => p.uid === session.ownerUid);
@@ -3336,9 +3347,39 @@ function clearPendingDisconnectForUid(uid) {
   }
 }
 
+// Bir oyuncu aynı anda yalnızca TEK maçta olabilir. Yarım kalmış eski odalar
+// (ör. arkadaş maçından çıkıp online'a geçince) yeni maçın mesajlarını ve
+// hamlelerini karıştırıyordu. Eski odada oyuncu "ayrıldı" sayılır, rakibi
+// kazanır; ayrılan oyuncunun soketine o odadan artık hiçbir mesaj gitmez.
+function retireOtherRoomsForUid(uid, keepRoomId) {
+  if (!uid) return;
+  for (const oldRoom of [...rooms.values()]) {
+    if (oldRoom.isFinished || oldRoom.roomId === keepRoomId) continue;
+    const pid = Object.keys(oldRoom.players).find(
+      (id) => oldRoom.players[id]?.uid === uid,
+    );
+    if (!pid) continue;
+    oldRoom.players[pid].ws = null;
+    const oppId = Object.keys(oldRoom.players).find((id) => id !== pid);
+    console.log(`[TEK ODA] ${uid} yeni maçta; eski oda ${oldRoom.roomId} kapatılıyor.`);
+    finishMatch(oldRoom, oppId || null, 'OPPONENT_LEFT').catch((err) => {
+      console.error(`[TEK ODA HATA] ${oldRoom.roomId}: ${err.message}`);
+    });
+  }
+}
+
 function rebindPlayerSocket(newWs, uid, sendMatchFoundAgain = false) {
   if (!uid) return false;
   clearPendingDisconnectForUid(uid);
+
+  // Birden fazla açık odası varsa yalnızca en yenisine bağlan, eskileri kapat.
+  const openRooms = [...rooms.values()].filter(
+    (r) => !r.isFinished && Object.values(r.players).some((p) => p?.uid === uid),
+  );
+  if (openRooms.length > 1) {
+    openRooms.sort((x, y) => (y.startedAt || 0) - (x.startedAt || 0));
+    retireOtherRoomsForUid(uid, openRooms[0].roomId);
+  }
 
   for (const client of wss.clients) {
     if (client !== newWs && client.uid === uid) {
@@ -4452,6 +4493,18 @@ function createMatchRoom(p1, p2, privateConfig = null) {
     const [pa, pb] = Object.values(roomState.players);
     cardRules.assignFairness(pa, pb);
     roomState.fairness = true;
+  }
+
+  for (const p of [p1, p2]) {
+    const uid = p.profile?.uid || p.ws?.uid;
+    if (!uid || p.isBot || p.ws?.isBot) continue;
+    retireOtherRoomsForUid(uid, roomId);
+    if (privateConfig) {
+      // Arkadaş maçı başladı: online sırada bekliyorsa sıradan çıkar.
+      for (let i = matchmakingQueue.length - 1; i >= 0; i--) {
+        if (matchmakingQueue[i]?.uid === uid) matchmakingQueue.splice(i, 1);
+      }
+    }
   }
 
   p1.ws.roomId = roomId;

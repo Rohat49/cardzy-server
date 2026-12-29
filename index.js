@@ -4277,6 +4277,18 @@ async function handleFindMatch(ws, request) {
     return;
   }
 
+  // Oyuncu başka masa seçtiyse eski masanın sırasından çıkar (aksi halde
+  // elmas masası seçen oyuncu eski altın masasında eşleşiyordu).
+  const wantedStakeId = economy.stakeFor
+    ? (economy.stakeFor(request?.stake)?.id || 'legacy')
+    : 'legacy';
+  for (let i = matchmakingQueue.length - 1; i >= 0; i--) {
+    const q = matchmakingQueue[i];
+    if ((q.ws.id === ws.id || q.uid === ws.uid) && (q.stake || 'legacy') !== wantedStakeId) {
+      matchmakingQueue.splice(i, 1);
+    }
+  }
+
   const existingQueueEntry = matchmakingQueue.find(
     (p) => p.ws.id === ws.id || p.uid === ws.uid,
   );
